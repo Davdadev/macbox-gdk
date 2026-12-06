@@ -553,16 +553,23 @@ static double stats_note_gpu_span(double gpu_start, double gpu_end)
 
 // `stats_note_gpu_span` for `done`. A gap past 100 ms is written at once with
 // when `done` was committed: late after the commit before it, the CPU held the
-// work back; late after its own commit, the GPU did.
+// work back; late after its own commit, the GPU did. The driver's span
+// (`kernelStartTime` to `kernelEndTime`, where residency is made) splits the
+// latter: `driver` waited before the driver took the buffer, `in driver` is
+// the driver's own time, `then` the wait for the GPU after it.
 static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial, double committed, double prev_committed)
 {
     double gap = stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
-    if (gap > 0.1 && gap < 1.0)
+    if (gap > 0.1 && gap < 1.0) {
+        double ks = done.kernelStartTime, ke = done.kernelEndTime;
+        int k = ks > 0.0 && ke >= ks;
         fprintf(stderr,
                 "macbox_metal: GPU idle %.0f ms before %s %llu: committed %.0f ms after the commit before, "
-                "started %.0f ms after its own commit, ran %.1f ms\n",
+                "started %.0f ms after its own commit (driver after %.0f ms, in driver %.1f ms, then %.0f ms), ran %.1f ms\n",
                 gap * 1e3, what, serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
+                k ? (ks - committed) * 1e3 : -1.0, k ? (ke - ks) * 1e3 : -1.0, k ? (done.GPUStartTime - ke) * 1e3 : -1.0,
                 (done.GPUEndTime - done.GPUStartTime) * 1e3);
+    }
 }
 
 enum {
