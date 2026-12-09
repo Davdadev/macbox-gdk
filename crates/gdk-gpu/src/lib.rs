@@ -72,6 +72,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(any(windows, test))]
+mod discard_hints;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
@@ -125,6 +127,8 @@ mod physical_runs;
 mod ranges;
 #[cfg(any(windows, test))]
 mod recent;
+#[cfg(any(windows, test))]
+mod reap_work;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod release_copies;
@@ -274,6 +278,7 @@ pub use physical_runs::{
 
 /// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`).
 #[cfg(windows)]
+#[track_caller]
 pub fn title_memory_committed(at: usize, len: usize) {
     title_memory_committed_with(at, len, true);
 }
@@ -282,6 +287,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// residency wiring for CPU-only allocations (`gpu_accessible == false`) until
 /// GPU work actually references them.
 #[cfg(windows)]
+#[track_caller]
 pub fn title_memory_committed_with(at: usize, len: usize, gpu_accessible: bool) {
     if metal::on() && at != 0 {
         if gpu_accessible {
@@ -290,6 +296,13 @@ pub fn title_memory_committed_with(at: usize, len: usize, gpu_accessible: bool) 
             metal::memory::defer_wrap(at, len);
         }
     }
+}
+
+/// Try to leave a new graphics reservation unwired until the native Metal
+/// backend needs it. The caller keeps the host virtual allocation committed.
+#[cfg(windows)]
+pub fn defer_large_graphics_commit(at: usize, len: usize) -> bool {
+    metal::on() && at != 0 && metal::memory::defer_large_graphics(at, len)
 }
 
 /// Unwraps title memory `[at, at + len)` before it is freed or unmapped under Metal.

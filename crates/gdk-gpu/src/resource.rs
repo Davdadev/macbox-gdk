@@ -169,6 +169,16 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// Bytes of title memory a texture takes from its start: its console
+/// layout's size ([`texture_layout`]), which [`footprint`] rounds up for
+/// the title to place the next resource after. Never more than it takes
+/// on the console (the layout leaves out the compression planes the
+/// console adds to targets). `None` for a format the layout does not know.
+#[cfg(any(windows, test))]
+pub(crate) fn title_bytes(desc: &ResourceDesc) -> Option<u64> {
+    texture_layout(desc).map(|t| t.size)
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -3256,6 +3266,44 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// A texture's title memory is its console layout's size, which is also
+    /// what the title is told to place the next texture after (`footprint`).
+    /// A 16-bit depth map takes half of what four bytes a texel say, so the
+    /// map placed right after it is not in it; a colour target of eight
+    /// bytes a texel takes more.
+    #[test]
+    fn a_textures_title_bytes_are_its_layouts_not_four_a_texel() {
+        const DEPTH_STENCIL: u32 = 2;
+        // D16_UNORM: one 2D map, then six faces.
+        let flat = ResourceDesc {
+            flags: DEPTH_STENCIL,
+            ..texture(768, 768, 55, 1)
+        };
+        let cube = ResourceDesc {
+            depth_or_array_size: 6,
+            flags: DEPTH_STENCIL,
+            ..texture(256, 256, 55, 1)
+        };
+        for (desc, texels) in [(flat, 768 * 768u64), (cube, 256 * 256 * 6)] {
+            let bytes = title_bytes(&desc).expect("a layout");
+            assert!(bytes >= texels * 2, "its texels' two bytes: {bytes}");
+            assert!(bytes < texels * 4, "not four bytes a texel: {bytes}");
+            let placed = footprint(&desc).expect("a footprint").size;
+            assert!(
+                bytes <= placed,
+                "within what the title places the next texture after: {bytes} of {placed}"
+            );
+        }
+        // RGBA16_FLOAT: eight bytes a texel, more than four.
+        let colour = ResourceDesc {
+            flags: 1,
+            ..texture(256, 256, 10, 1)
+        };
+        assert!(title_bytes(&colour).expect("a layout") >= 256 * 256 * 8);
+        // A format the layout does not know has no size here.
+        assert_eq!(title_bytes(&texture(64, 64, 0xFFFF, 1)), None);
     }
 
     fn heap(size: u64) -> This {

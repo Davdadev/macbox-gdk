@@ -18,9 +18,24 @@ fn mode_for(value: Option<&str>) -> UpscaleMode {
     }
 }
 
+fn effective_mode(requested: UpscaleMode, supports_temporal: bool) -> UpscaleMode {
+    match requested {
+        UpscaleMode::Temporal if !supports_temporal => UpscaleMode::Spatial,
+        mode => mode,
+    }
+}
+
 fn mode() -> UpscaleMode {
     static MODE: OnceLock<UpscaleMode> = OnceLock::new();
-    *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let requested = mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref());
+        let supports_temporal = requested == UpscaleMode::Temporal && gdk_gpu::external::supports_temporal_upscaling();
+        let mode = effective_mode(requested, supports_temporal);
+        if mode != requested {
+            tracing::info!("MetalFX temporal upscaling is unavailable in this process; using spatial without jitter");
+        }
+        mode
+    })
 }
 
 fn selected_for(gpu: Option<&str>, spatial: Option<&str>) -> bool {
@@ -238,7 +253,20 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, selected_for};
+    use super::{UpscaleMode, effective_mode, jitter_offset, jitter_phases, mode_for, selected_for};
+
+    #[test]
+    fn unavailable_temporal_scaler_advertises_spatial_jitter() {
+        let spatial = effective_mode(UpscaleMode::Temporal, false);
+        assert_eq!(spatial, UpscaleMode::Spatial);
+        assert_eq!(jitter_phases(1280, 1920, spatial), 1);
+        assert_eq!(jitter_offset(7, 18, spatial), (0.0, 0.0));
+        assert_eq!(effective_mode(UpscaleMode::Temporal, true), UpscaleMode::Temporal);
+        for mode in [UpscaleMode::Spatial, UpscaleMode::Bilinear] {
+            assert_eq!(effective_mode(mode, false), mode);
+            assert_eq!(effective_mode(mode, true), mode);
+        }
+    }
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {

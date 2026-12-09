@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
+use crate::reap_work;
 use super::Handle;
 
 /// One wrapped range.
@@ -53,6 +55,125 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+
+/// Large, newly reserved and committed graphics allocations awaiting their
+/// first Metal consumer. Modify under WRAPS.write so promotion, replacement
+/// and guest unmapping cannot race a native wrap of the same committed pages.
+static DEFERRED_GRAPHICS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static DEFERRED_GRAPHICS_COUNT: AtomicU64 = AtomicU64::new(0);
+const DEFER_GRAPHICS_MIN: usize = 128 << 20;
+const TITLE_PAGE: usize = 1 << 16;
+
+fn graphics_overlaps(
+    ranges: &BTreeMap<usize, usize>, at: usize, len: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let end = at.saturating_add(len.max(1));
+    let start = ranges
+        .range(..at)
+        .next_back()
+        .filter(|&(&base, &bytes)| base.saturating_add(bytes) > at)
+        .map_or(at, |(&base, _)| base);
+    ranges.range(start..end).map(|(&base, &bytes)| (base, bytes))
+}
+
+fn graphics_pending_overlaps(at: usize, len: usize) -> bool {
+    DEFERRED_GRAPHICS_COUNT.load(Ordering::Acquire) != 0
+        && graphics_overlaps(&DEFERRED_GRAPHICS.read().unwrap_or_else(|e| e.into_inner()), at, len)
+            .next()
+            .is_some()
+}
+
+/// Try to leave a newly committed graphics range on the CPU until it is
+/// translated or named in a GPU page table. Its Windows allocation is live
+/// throughout. Only whole, aligned allocations take this path.
+pub(crate) fn defer_large_graphics(at: usize, len: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len < DEFER_GRAPHICS_MIN
+        || !at.is_multiple_of(TITLE_PAGE)
+        || !len.is_multiple_of(TITLE_PAGE)
+        || at.checked_add(len).is_none()
+        || !*ON.get_or_init(|| std::env::var("MACBOX_METAL_LAZY_GRAPHICS_WRAPS").as_deref() == Ok("1"))
+    {
+        return false;
+    }
+    register_graphics_wrap(at, len)
+}
+
+fn register_graphics_wrap(at: usize, len: usize) -> bool {
+    let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut pending = DEFERRED_GRAPHICS.write().unwrap_or_else(|e| e.into_inner());
+    if has_overlap(&map, at, len)
+        || graphics_overlaps(&pending, at, len).next().is_some()
+        || super::pages::named_bytes(at as u64, len as u64) != 0
+    {
+        return false;
+    }
+    pending.insert(at, len);
+    DEFERRED_GRAPHICS_COUNT.store(pending.len() as u64, Ordering::Release);
+    drop(pending);
+    drop(map);
+    tracing::info!(bytes = len, "Metal graphics wrap deferred");
+    true
+}
+
+/// Promote any deferred commit intersecting a GPU access. Recheck under the
+/// wrap lock after the pending-map fast check. On refusal, leave the commit
+/// pending for a later attempt. The existing wrapping path keeps contiguous
+/// buffers, page ids and descriptor wakeups identical to an eager commit.
+#[track_caller]
+pub(super) fn ensure_graphics_wrapped(at: u64, len: u64) {
+    let (at, len) = (at as usize, len as usize);
+    if at == 0 || len == 0 || !graphics_pending_overlaps(at, len) {
+        return;
+    }
+    let Some(m) = super::metal() else { return };
+    let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut pending = DEFERRED_GRAPHICS.write().unwrap_or_else(|e| e.into_inner());
+    let incoming: Vec<_> = graphics_overlaps(&pending, at, len).collect();
+    let mut ready = Vec::new();
+    for (base, bytes) in incoming {
+        if insert_owned_wrap(m, &mut map, base, bytes) {
+            pending.remove(&base);
+            ready.push((base, bytes));
+        }
+    }
+    DEFERRED_GRAPHICS_COUNT.store(pending.len() as u64, Ordering::Release);
+    drop(pending);
+    drop(map);
+    for (base, bytes) in ready {
+        crate::descriptor::metal::wraps_arrived(base as u64, bytes as u64);
+        tracing::info!(bytes, "Metal deferred graphics wrap promoted");
+    }
+}
+
+fn fully_covers_graphics_commit(base: usize, bytes: usize, at: usize, len: usize) -> bool {
+    if len == 0 {
+        at == base
+    } else {
+        at <= base && at.saturating_add(len) >= base.saturating_add(bytes)
+    }
+}
+
+/// Re-enter the normal eager lifecycle if a pending allocation is partially
+/// replaced or decommitted. A whole release can discard the pending record
+/// directly. This runs before the wrap is removed and before host unmapping.
+fn prepare_graphics_change(
+    m: &super::Metal, map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize,
+) {
+    if DEFERRED_GRAPHICS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut pending = DEFERRED_GRAPHICS.write().unwrap_or_else(|e| e.into_inner());
+    let affected: Vec<_> = graphics_overlaps(&pending, at, len).collect();
+    for (base, bytes) in affected {
+        if !fully_covers_graphics_commit(base, bytes, at, len) {
+            insert_owned_wrap(m, map, base, bytes);
+        }
+        pending.remove(&base);
+    }
+    DEFERRED_GRAPHICS_COUNT.store(pending.len() as u64, Ordering::Release);
+}
+
 /// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
 /// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
 /// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on). Each entry stores
@@ -128,6 +249,7 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
 /// `MACBOX_MLOCK_XMEM=1`, pins the range in wired physical RAM via `mlock`
 /// (subject to the bridge's host headroom cap) so macOS cannot compress or
 /// swap it.
+#[track_caller]
 pub(crate) fn defer_wrap(at: usize, len: usize) {
     let Some(m) = super::metal() else {
         return;
@@ -135,7 +257,7 @@ pub(crate) fn defer_wrap(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    if !lazy_cpu_wraps() {
+    if !lazy_cpu_wraps() || graphics_pending_overlaps(at, len) {
         wrap(at, len);
         return;
     }
@@ -410,6 +532,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             (lo as usize, lo.saturating_add(2 * CHUNK) as usize)
         }
     };
+    ensure_graphics_wrapped(va, (hi_limit as u64).saturating_sub(va).max(1));
     let va_u = va as usize;
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let (&first, w) = match map.range(..=va_u).next_back() {
@@ -985,6 +1108,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
+    ensure_graphics_wrapped(va, len.max(1));
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut place = find(&map, va as usize);
     // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
@@ -1279,7 +1403,8 @@ fn has_overlap(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
 /// `handle` (`gpu` is the slice's GPU address). No `newBufferWithBytesNoCopy`
 /// call and no residency-set mutation occur.
 pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
-    if super::metal().is_none() || len == 0 || handle == 0 {
+    let Some(m) = super::metal() else { return };
+    if len == 0 || handle == 0 {
         return;
     }
     // Fast path: pure non-overlapping insert does not release or modify any
@@ -1287,6 +1412,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // descriptor-heap sync and `queue::pump` during streaming bursts).
     {
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1311,6 +1437,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
+            super::buffer_trace::mapped(handle, at, base_offset, len);
             WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
             WRAP_EPOCH.fetch_add(1, Ordering::Release);
             if adj_touched {
@@ -1324,6 +1451,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     loop {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1354,6 +1482,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
+        super::buffer_trace::mapped(handle, at, base_offset, len);
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
@@ -1369,52 +1498,21 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
+#[track_caller]
 pub(crate) fn wrap(at: usize, len: usize) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
     }
-    // Fast path: non-overlapping commit never invalidates existing wraps, so
-    // skip `BUILDING.write()`.
+    // A non-overlapping commit need not take BUILDING.write.
     {
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
         }
         if !has_overlap(&map, at, len) {
-            let wrapped = match wrap_writable(m, at, len) {
-                Some(w) => {
-                    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
-                        || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                    let id = super::pages::added(at as u64, len as u64, w.gpu);
-                    map.insert(
-                        at,
-                        Wrap {
-                            len,
-                            handle: w.handle,
-                            base_offset: 0,
-                            gpu: w.gpu,
-                            id,
-                            wrap_id: next_wrap_id(),
-                            owned: true,
-                            touched: AtomicBool::new(false),
-                            last_used: AtomicU64::new(crate::frame::current()),
-                        },
-                    );
-                    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-                    WRAP_EPOCH.fetch_add(1, Ordering::Release);
-                    if adj_touched {
-                        note_grown_wrap(at);
-                    }
-                    true
-                }
-                None => {
-                    if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
-                    }
-                    false
-                }
-            };
+            let wrapped = insert_owned_wrap(m, &mut map, at, len);
             drop(map);
             if wrapped {
                 crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
@@ -1423,60 +1521,61 @@ pub(crate) fn wrap(at: usize, len: usize) {
         }
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
         }
-        // Remove any overlapping wraps before waiting for the GPU so no new
-        // submission or heap mirror can pick them up while we drain.
         let removed = remove_in(&mut map, at, len);
         if !removed.is_empty() {
             drop(map);
-            drop(_building);
+            drop(building);
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable(m, at, len) {
-            Some(w) => {
-                let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
-                    || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                let id = super::pages::added(at as u64, len as u64, w.gpu);
-                map.insert(
-                    at,
-                    Wrap {
-                        len,
-                        handle: w.handle,
-                        base_offset: 0,
-                        gpu: w.gpu,
-                        id,
-                        wrap_id: next_wrap_id(),
-                        owned: true,
-                        touched: AtomicBool::new(false),
-                        last_used: AtomicU64::new(crate::frame::current()),
-                    },
-                );
-                WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-                WRAP_EPOCH.fetch_add(1, Ordering::Release);
-                if adj_touched {
-                    note_grown_wrap(at);
-                }
-                true
-            }
-            None => {
-                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
-                }
-                false
-            }
-        };
+        let wrapped = insert_owned_wrap(m, &mut map, at, len);
         drop(map);
-        drop(_building);
+        drop(building);
         if wrapped {
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         }
         return;
     }
+}
+
+#[track_caller]
+fn insert_owned_wrap(m: &super::Metal, map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
+    debug_assert!(!has_overlap(map, at, len));
+    let Some(w) = wrap_writable(m, at, len) else {
+        if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+        }
+        return false;
+    };
+    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+        || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+    let id = super::pages::added(at as u64, len as u64, w.gpu);
+    map.insert(
+        at,
+        Wrap {
+            len,
+            handle: w.handle,
+            base_offset: 0,
+            gpu: w.gpu,
+            id,
+            wrap_id: next_wrap_id(),
+            owned: true,
+            touched: AtomicBool::new(false),
+            last_used: AtomicU64::new(crate::frame::current()),
+        },
+    );
+    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+    if adj_touched {
+        note_grown_wrap(at);
+    }
+    true
 }
 
 /// Releases every wrap that overlaps `[at, at + len)` (`len` 0: the wrap
@@ -1490,6 +1589,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
 /// Wraps `[at, at + len)` of title memory for the GPU with every page
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
+#[track_caller]
 fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
@@ -1556,7 +1656,9 @@ pub(crate) fn bury(handle: super::Handle) {
     {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
-        if state.counts.contains_key(&handle) {
+        let waits_for_pins = state.counts.contains_key(&handle);
+        super::buffer_trace::release_queued(handle, waits_for_pins);
+        if waits_for_pins {
             state.buried.insert(handle);
             return;
         }
@@ -1609,6 +1711,10 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    pub(super) fn handles(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.handles.iter().copied()
+    }
+
     /// Returns `true` when no handles are currently pinned by this set.
     pub(crate) fn is_empty(&self) -> bool {
         self.handles.is_empty()
@@ -1809,13 +1915,13 @@ fn drain_deferred_ids() {
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
 struct ReapRequest {
     frame: u64,
-    need_bg: bool,
+    work: u8,
     presents: Vec<(u64, u64)>,
 }
 
 static REAP_WORKER_STATE: Mutex<ReapRequest> = Mutex::new(ReapRequest {
     frame: 0,
-    need_bg: false,
+    work: 0,
     presents: Vec::new(),
 });
 static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -1824,21 +1930,32 @@ fn start_reap_worker() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
+            let mut pressure_trim = super::auto_trim_enabled().then(reap_work::PressureTrim::default);
+            let mut trim_request = std::env::var_os("MACBOX_METAL_TRIM_FILE")
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    tracing::info!(path = %path.to_string_lossy(), "Metal cache cleanup trigger armed");
+                    reap_work::TrimRequest::new(path.into(), Instant::now())
+                });
             loop {
-                let (frame, need_bg, pending_presents) = {
+                let (frame, work, pending_presents) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if g.need_bg || !g.presents.is_empty() {
-                            let f = g.frame;
-                            let bg = g.need_bg;
-                            g.need_bg = false;
-                            let p = std::mem::take(&mut g.presents);
-                            break (f, bg, p);
+                    while g.work == 0 && g.presents.is_empty() {
+                        if trim_request.is_some() {
+                            let (next, wait) = REAP_WORKER_CV.wait_timeout(g, reap_work::TRIM_POLL)
+                                .unwrap_or_else(|e| e.into_inner());
+                            g = next;
+                            if wait.timed_out() {
+                                break;
+                            }
+                        } else {
+                            g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
+                    (g.frame, std::mem::take(&mut g.work), std::mem::take(&mut g.presents))
                 };
-                if !pending_presents.is_empty()
+                let trim = trim_request.as_mut().is_some_and(|request| request.take(Instant::now()));
+                if (!pending_presents.is_empty() || trim)
                     && let Some(m) = super::metal()
                 {
                     let done = m.completed();
@@ -1898,22 +2015,38 @@ fn start_reap_worker() {
                         }
                     }
                 }
-                if !need_bg || frame == 0 {
-                    continue;
-                }
-                let phase = frame % 30;
-                let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && phase == 15) {
+                if work & reap_work::TEXTURES != 0 {
                     super::texture::evict_unused(frame);
                 }
-                if phase == 10 || (pressure && phase == 25) {
+                if work & reap_work::SPANS != 0 {
                     evict_cold_spans(frame);
                 }
-                if phase == 20 {
-                    crate::descriptor::metal::evict_unused_typed(frame);
+                if work & reap_work::TYPED_VIEWS != 0 || trim {
+                    let typed_views = crate::descriptor::metal::evict_unused_typed(frame, trim);
+                    if trim {
+                        let (textures, depth_planes, texture_bytes_queued) = super::texture::trim_idle_textures();
+                        let upload_bytes_released = super::texture::trim_idle_uploads();
+                        tracing::info!(
+                            textures, depth_planes, typed_views, texture_bytes_queued, upload_bytes_released,
+                            "Metal idle cache cleanup"
+                        );
+                    }
                 }
-                if frame.is_multiple_of(4) && has_buried_pins() {
+                if work & reap_work::BURIED_PINS != 0 {
                     crate::list::metal::release_buried_segment_pins();
+                }
+                if !trim && let Some(policy) = &mut pressure_trim {
+                    let allocated_bytes = super::allocated_bytes();
+                    let working_set_bytes = super::working_set();
+                    if let Some(last_frame) = policy.cutoff(Instant::now(), frame, allocated_bytes, working_set_bytes) {
+                        let (textures, texture_bytes_queued) = super::texture::trim_cold_textures(last_frame);
+                        if textures != 0 {
+                            tracing::info!(
+                                textures, texture_bytes_queued, allocated_bytes, working_set_bytes,
+                                "Metal automatic texture cleanup"
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -1928,21 +2061,14 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         return;
     }
     start_reap_worker();
-    let need_bg = if frame > 0 {
-        let phase = frame % 30;
-        phase == 0
-            || phase == 10
-            || phase == 20
-            || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
-    } else {
-        false
-    };
+    let pressure = matches!(frame % 30, 15 | 25) && super::texture::under_memory_pressure();
+    let buried_pins = frame > 0 && frame.is_multiple_of(4) && has_buried_pins();
+    let work = reap_work::due(frame, pressure, buried_pins);
     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if frame > g.frame {
         g.frame = frame;
     }
-    g.need_bg |= need_bg;
+    g.work |= work;
     g.presents.push((frame, last_serial));
     REAP_WORKER_CV.notify_one();
 }
@@ -2042,6 +2168,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
     };
@@ -2110,10 +2237,11 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// records the returned serial so any later reuse of the same physical page
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
-    super::metal()?;
+    let m = super::metal()?;
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prepare_graphics_change(m, &mut map, at, len);
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
     };
@@ -2131,7 +2259,7 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
         let (at, len) = ranges[0];
         return unwrap_deferred(at, len);
     }
-    super::metal()?;
+    let m = super::metal()?;
     let intervals = coalesce_ranges(ranges);
     if intervals.is_empty() {
         return None;
@@ -2139,6 +2267,11 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if DEFERRED_GRAPHICS_COUNT.load(Ordering::Acquire) != 0 {
+            for &(at, end) in &intervals {
+                prepare_graphics_change(m, &mut map, at, end - at);
+            }
+        }
         remove_intervals_in(&mut map, &intervals)
     };
     finish_deferred_removed(removed)
@@ -2152,6 +2285,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
 fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
+    let trace = super::buffer_trace::enabled();
+    let mut unmapped = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
@@ -2215,11 +2350,15 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             let w_len = w.len;
             if w.owned {
                 removed.wraps.push(w);
+            } else if trace {
+                unmapped.push(start);
             }
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
     }
     note_removed_wraps(&removed_wrap_ids);
+    let retire_token = if removed.needs_wait && !unmapped.is_empty() { super::queue::pending_token() } else { 0 };
+    super::buffer_trace::unmapped(&unmapped, retire_token);
     removed
 }
 
@@ -2331,6 +2470,85 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_graphics_overlap_and_full_release_follow_half_open_ranges() {
+        let page = TITLE_PAGE;
+        let pending = BTreeMap::from([(page, page * 2), (page * 4, page)]);
+        assert_eq!(graphics_overlaps(&pending, page * 3, page).count(), 0);
+        assert_eq!(
+            graphics_overlaps(&pending, page * 2, page * 3).collect::<Vec<_>>(),
+            [(page, page * 2), (page * 4, page)],
+        );
+        assert!(fully_covers_graphics_commit(page, page * 2, page, 0));
+        assert!(fully_covers_graphics_commit(page, page * 2, page, page * 2));
+        assert!(!fully_covers_graphics_commit(page, page * 2, page * 2, page));
+    }
+
+    #[test]
+    fn deferred_graphics_promotes_on_lookup_or_page_naming_and_cancels_on_release() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let name = "deferred_graphics_promotes_on_lookup_or_page_naming_and_cancels_on_release";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let len = 2 * TITLE_PAGE;
+        for consumer in ["buffer", "root", "page-table", "release"] {
+            // SAFETY: a fresh allocation with no caller-controlled pointers.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            let base = at as usize;
+            // SAFETY: bytes inside the live test allocation.
+            unsafe { at.cast::<u8>().add(TITLE_PAGE).write(0x71) };
+            assert!(register_graphics_wrap(base, len));
+            assert!(range_unwrapped(base, base + len));
+
+            if consumer == "release" {
+                unwrap(base, 0);
+                assert!(!graphics_pending_overlaps(base, len));
+                assert!(range_unwrapped(base, base + len));
+            } else {
+                let address = (base + TITLE_PAGE) as u64;
+                let place = match consumer {
+                    "buffer" => std::thread::scope(|scope| {
+                        let other = scope.spawn(move || translate(address, 1));
+                        let this = translate(address, 1);
+                        assert_eq!(this, other.join().expect("parallel GPU lookup completed"));
+                        this
+                    }),
+                    "root" => translate_root_view(address),
+                    "page-table" => {
+                        super::super::pages::name_buffer(base as u64, len as u64);
+                        assert_eq!(wrapped_run_end(base), Some(base + len));
+                        translate(address, 1)
+                    }
+                    _ => unreachable!("unknown graphics consumer"),
+                }
+                .expect("the committed range was promoted");
+                assert_eq!(place.offset, TITLE_PAGE as u64);
+                // SAFETY: the original CPU view remains live after promotion.
+                assert_eq!(unsafe { at.cast::<u8>().add(TITLE_PAGE).read() }, 0x71);
+                assert!(!graphics_pending_overlaps(base, len));
+                let mut stream = super::super::Stream::default();
+                stream.fill(place.handle, place.offset, 4, 0xa4);
+                let serial = m.submit(&mut stream).expect("submit a write to the promoted buffer");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                // SAFETY: the GPU write has completed and the memory remains live.
+                assert_eq!(unsafe { at.cast::<u8>().add(TITLE_PAGE).read() }, 0xa4);
+                if consumer == "page-table" {
+                    super::super::pages::buffer_released(base as u64, len as u64);
+                }
+                unwrap(base, 0);
+            }
+            // SAFETY: the native wrap has been removed from the live map and
+            // its GPU write was waited above.
+            assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        }
+    }
 
     #[test]
     fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {

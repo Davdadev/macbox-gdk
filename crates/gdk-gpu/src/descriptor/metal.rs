@@ -2920,12 +2920,16 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Arc<TypedView>> {
 /// no live descriptor-heap slot holds their `resource_id`) from [`TYPED`] and
 /// [`SHADOW_TYPED`] so long-lived ring/heap wraps cannot accumulate hundreds of
 /// thousands of leaked `MTLTexture` buffer views in `Malloc Tiny`.
-pub(crate) fn evict_unused_typed(frame: u64) {
+pub(crate) fn evict_unused_typed(frame: u64, trim: bool) -> usize {
     const TYPED_CAP: usize = 2048;
     const SHADOW_CAP: usize = 256;
     const MIN_AGE: u64 = 60;
     let mut dropped: Vec<Arc<TypedView>> = Vec::new();
-    if TYPED_COUNT.load(Ordering::Relaxed) > TYPED_CAP {
+    let unused = |tv: &Arc<TypedView>| {
+        Arc::strong_count(tv) == 1
+            && (trim || frame.saturating_sub(tv.last_used.load(Ordering::Relaxed)) >= MIN_AGE)
+    };
+    if trim || TYPED_COUNT.load(Ordering::Relaxed) > TYPED_CAP {
         for shard in &TYPED {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
             let Some(map) = guard.as_mut() else { continue };
@@ -2933,7 +2937,7 @@ pub(crate) fn evict_unused_typed(frame: u64) {
             map.retain(|_, by_wrap| {
                 let mut dead = Vec::new();
                 for (k, tv) in by_wrap.iter() {
-                    if Arc::strong_count(tv) == 1 && frame.saturating_sub(tv.last_used.load(Ordering::Relaxed)) >= MIN_AGE {
+                    if unused(tv) {
                         dead.push(*k);
                     }
                 }
@@ -2950,14 +2954,14 @@ pub(crate) fn evict_unused_typed(frame: u64) {
             }
         }
     }
-    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) > SHADOW_CAP {
+    if trim || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) > SHADOW_CAP {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_mut() {
             let mut removed_n = 0usize;
             map.retain(|_, by_wrap| {
                 let mut dead = Vec::new();
                 for (k, tv) in by_wrap.iter() {
-                    if Arc::strong_count(tv) == 1 && frame.saturating_sub(tv.last_used.load(Ordering::Relaxed)) >= MIN_AGE {
+                    if unused(tv) {
                         dead.push(*k);
                     }
                 }
@@ -2974,7 +2978,7 @@ pub(crate) fn evict_unused_typed(frame: u64) {
             }
         }
     }
-    drop(dropped);
+    dropped.len()
 }
 
 /// Evicts any descriptor-heap slots currently pinning one of `targets`, replacing

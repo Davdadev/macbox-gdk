@@ -359,9 +359,8 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
-    /// Texture handles discarded via `DiscardResource(res, NULL)` whose next render-pass
-    /// attachment load can safely use `MTLLoadActionDontCare`.
-    discarded: Vec<Handle>,
+    /// Whole-texture discard hints usable before any intervening GPU command.
+    discarded: crate::discard_hints::DiscardHints<MetalTexture>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -2056,6 +2055,14 @@ impl Recording {
                 layers = 1;
             }
         }
+        // A deferred clear can write through a different view of an attachment.
+        if !self.pending_clears.is_empty() {
+            self.discarded.clear();
+        }
+        let discard_loads = self.discarded.take_at(self.current.stream.words().len());
+        let discard_load = |t: &Arc<MetalTexture>| {
+            discard_loads.iter().any(|entry| entry.as_ptr() == Arc::as_ptr(t))
+        };
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
@@ -2074,9 +2081,7 @@ impl Recording {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
                         cval = c.color;
-                        self.discarded.retain(|&h| h != orig_tex);
-                    } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
-                        self.discarded.swap_remove(dpos);
+                    } else if discard_load(&t) {
                         a.load = 2;
                     }
                     if layers > 1 && a.slice > 0
@@ -2115,9 +2120,7 @@ impl Recording {
                     s_load = 1;
                     sval = c.sval;
                 }
-                self.discarded.retain(|&h| h != orig_tex);
-            } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
-                self.discarded.swap_remove(dpos);
+            } else if discard_load(&t) {
                 d_load = 2;
                 s_load = 2;
             }
@@ -2472,15 +2475,13 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
 /// Records a whole-resource `DiscardResource(resource, NULL)` hint so the next
 /// render pass binding this texture can use `MTLLoadActionDontCare`.
 pub(crate) fn discard_resource(this: This, resource: This) {
-    let Some(t) = crate::metal::texture::texture(resource) else {
+    let Some(t) = crate::metal::texture::cached_texture(resource) else {
         return;
     };
     with_state(this, |r| {
         if !r.open_pass_uses_handle(t.handle) {
             r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
-            if !r.discarded.contains(&t.handle) {
-                r.discarded.push(t.handle);
-            }
+            r.discarded.record(r.current.stream.words().len(), &t);
         }
     });
 }

@@ -24,6 +24,12 @@ impl Ranges {
         self.0.is_empty()
     }
 
+    /// Total bytes in the union of the ranges.
+    #[cfg(any(windows, test))]
+    pub(crate) fn total_len(&self) -> usize {
+        self.iter().map(|(from, to)| to - from).sum()
+    }
+
     /// Takes the whole queued ranges that intersect [`from`, `to`).
     /// This keeps the original refresh boundaries for the ranges that go.
     #[cfg(any(windows, test))]
@@ -570,5 +576,15 @@ mod tests {
             }
             assert_eq!(rebuilt, bits, "step {step}");
         }
+    }
+
+    #[test]
+    fn alias_union_counts_each_byte_once() {
+        let mut ranges = Ranges::default();
+        for (from, to) in [(64, 128), (0, 64), (0, 64), (32, 96), (24, 40), (256, 320)] {
+            ranges.insert(from, to, 0);
+        }
+        assert_eq!(ranges.total_len(), 192);
+        assert_eq!(ranges.iter().collect::<Vec<_>>(), [(0, 128), (256, 320)]);
     }
 }

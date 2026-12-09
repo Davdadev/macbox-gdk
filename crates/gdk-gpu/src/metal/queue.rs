@@ -35,6 +35,8 @@ struct Owed {
     segments: Vec<SubmittedSegment>,
     /// Wraps resolved anew at submission time, pinned until the GPU finishes.
     pins: super::memory::Pins,
+    /// Recorded handles for streams used without re-resolution, for buffer tracing.
+    trace_handles: Vec<super::Handle>,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
 }
@@ -158,6 +160,12 @@ pub(crate) fn advance_finished_tokens() {
     if advanced != 0 {
         FINISHED_SEQ.fetch_max(advanced, Ordering::Release);
     }
+}
+
+/// Most recent FIFO token whose work has been observed to complete.
+pub(super) fn finished_token() -> u64 {
+    advance_finished_tokens();
+    FINISHED_SEQ.load(Ordering::Acquire)
 }
 
 /// Monotonic token covering every GPU submission enqueued so far (zero locks/stalls).
@@ -375,6 +383,7 @@ fn pump(s: &mut State) -> u32 {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
+        let trace = super::buffer_trace::enabled();
         // Hold `BUILDING.read` across `move_epoch` / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
@@ -409,7 +418,11 @@ fn pump(s: &mut State) -> u32 {
                 // an adjacent wrap arrive).
                 let valid = {
                     let pins = segment.pins.lock().unwrap_or_else(|e| e.into_inner());
-                    super::memory::segment_valid(&pins, segment.unmap_epoch, segment.grow_epoch)
+                    let valid = super::memory::segment_valid(&pins, segment.unmap_epoch, segment.grow_epoch);
+                    if valid && trace {
+                        o.trace_handles.extend(pins.handles());
+                    }
+                    valid
                 };
                 let resolved = if valid {
                     None
@@ -425,6 +438,10 @@ fn pump(s: &mut State) -> u32 {
                         RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
                     }
                     o.pins.extend_from(resolved_pins);
+                    if res.is_none() && trace {
+                        let pins = segment.pins.lock().unwrap_or_else(|e| e.into_inner());
+                        o.trace_handles.extend(pins.handles());
+                    }
                     res
                 };
                 segment.expand_rects();
@@ -797,6 +814,7 @@ fn workers() {
                             owed.pending_ids.extend(next_owed.pending_ids);
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
+                            owed.trace_handles.extend(next_owed.trace_handles);
                             owed.staging.extend(next_owed.staging);
                         }
                     }
@@ -826,9 +844,19 @@ fn workers() {
                             continue;
                         }
                         let res = m.submit_words(&words);
+                        let mut owed = owed;
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
+                                if super::buffer_trace::enabled() {
+                                    let mut recorded = std::mem::take(&mut owed.trace_handles);
+                                    recorded.sort_unstable();
+                                    recorded.dedup();
+                                    super::buffer_trace::submitted(
+                                        recorded.into_iter().chain(owed.pins.handles()),
+                                        serial,
+                                    );
+                                }
                                 if sync() {
                                     m.wait(serial, Duration::from_secs(2));
                                 }
@@ -841,7 +869,6 @@ fn workers() {
                                 None
                             }
                         };
-                        let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             let s = match serial {

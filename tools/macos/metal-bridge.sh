@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -493,6 +493,22 @@ static u64 last_serial;
 // ended in an error.
 static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
+static _Atomic u64 *oom_word;
+
+static void trace_buffer_oom(id<MTLCommandBuffer> done, const char *source, u64 serial, u64 frame)
+{
+    if (!oom_word) return;
+    NSError *error = done.error;
+    if (error.code != MTLCommandBufferErrorOutOfMemory ||
+        ![error.domain isEqualToString:MTLCommandBufferErrorDomain]) return;
+    u64 count = atomic_fetch_add_explicit(oom_word, 1, memory_order_release) + 1;
+    fprintf(stderr, "Metal buffer trace OOM count=%llu source=%s serial=%llu frame=%llu "
+            "completed_serial=%llu allocated_bytes=%llu working_set_bytes=%llu "
+            "standalone_bytes=%llu wrap_bytes=%llu\n",
+            count, source, serial, frame, atomic_load(completion_word),
+            (u64)device.currentAllocatedSize, (u64)device.recommendedMaxWorkingSetSize,
+            atomic_load(&res_sbuf_bytes), atomic_load(&res_wrap_bytes));
+}
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
 
@@ -553,16 +569,23 @@ static double stats_note_gpu_span(double gpu_start, double gpu_end)
 
 // `stats_note_gpu_span` for `done`. A gap past 100 ms is written at once with
 // when `done` was committed: late after the commit before it, the CPU held the
-// work back; late after its own commit, the GPU did.
+// work back; late after its own commit, the GPU did. The driver's span
+// (`kernelStartTime` to `kernelEndTime`, where residency is made) splits the
+// latter: `driver` waited before the driver took the buffer, `in driver` is
+// the driver's own time, `then` the wait for the GPU after it.
 static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial, double committed, double prev_committed)
 {
     double gap = stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
-    if (gap > 0.1 && gap < 1.0)
+    if (gap > 0.1 && gap < 1.0) {
+        double ks = done.kernelStartTime, ke = done.kernelEndTime;
+        int k = ks > 0.0 && ke >= ks;
         fprintf(stderr,
                 "macbox_metal: GPU idle %.0f ms before %s %llu: committed %.0f ms after the commit before, "
-                "started %.0f ms after its own commit, ran %.1f ms\n",
+                "started %.0f ms after its own commit (driver after %.0f ms, in driver %.1f ms, then %.0f ms), ran %.1f ms\n",
                 gap * 1e3, what, serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
+                k ? (ks - committed) * 1e3 : -1.0, k ? (ke - ks) * 1e3 : -1.0, k ? (done.GPUStartTime - ke) * 1e3 : -1.0,
                 (done.GPUEndTime - done.GPUStartTime) * 1e3);
+    }
 }
 
 enum {
@@ -960,7 +983,7 @@ static void unmake_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
-static void make_resident_wrap(id<MTLAllocation> allocation)
+static void make_resident_recent(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
     [residency_recent addAllocation:allocation];
@@ -1028,6 +1051,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 }
 
 static void prune_empty_tex_heaps(void);
+static void trim_private_scratch(void);
 static void maintain_residency_on_present(u64 frame)
 {
     os_unfair_lock_lock(&residency_lock);
@@ -1088,10 +1112,22 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 }
 
 static void mfx_fg_init(void);
+static int mfx_temporal_allowed(void);
+static int mfx_temporal_supported;
+enum texture_heap_mode { TEXTURE_HEAPS_ALL, TEXTURE_HEAPS_NONE, TEXTURE_HEAPS_SMALL };
+static enum texture_heap_mode private_texture_heaps;
+
+static enum texture_heap_mode texture_heap_mode(const char *value)
+{
+    if (value && strcmp(value, "0") == 0) return TEXTURE_HEAPS_NONE;
+    if (value && strcmp(value, "small") == 0) return TEXTURE_HEAPS_SMALL;
+    return TEXTURE_HEAPS_ALL;
+}
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
+static _Atomic u64 *allocated_bytes_word;
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling, allocated_bytes, oom_count; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1102,6 +1138,11 @@ static NTSTATUS init(void *p)
             return 0;
         }
         if (!device) {
+            private_texture_heaps = texture_heap_mode(getenv("MACBOX_METAL_TEX_HEAPS"));
+            if (private_texture_heaps == TEXTURE_HEAPS_NONE)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_TEX_HEAPS=0: using standalone private textures\n");
+            else if (private_texture_heaps == TEXTURE_HEAPS_SMALL)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_TEX_HEAPS=small: using heaps for small private textures\n");
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
@@ -1141,6 +1182,7 @@ static NTSTATUS init(void *p)
             init_cache(a->cache, a->archive_write != 0);
             os_health_init();
             mfx_fg_init();
+            mfx_temporal_supported = device && [MTLFXTemporalScalerDescriptor supportsDevice:device] && mfx_temporal_allowed();
         }
         if (!device || !queue || !event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1153,6 +1195,9 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        a->temporal_upscaling = mfx_temporal_supported;
+        allocated_bytes_word = (_Atomic u64 *)(uintptr_t)a->allocated_bytes;
+        oom_word = (_Atomic u64 *)(uintptr_t)a->oom_count;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -2289,10 +2334,12 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                u64 interp_frame = a->frame;
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
+                                        trace_buffer_oom(done, "present-interpolation", 0, interp_frame);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -2398,6 +2445,7 @@ static NTSTATUS present(void *p)
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
+                trace_buffer_oom(done, "present", 0, shown);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
@@ -2412,6 +2460,7 @@ static NTSTATUS present(void *p)
         attach_residency(commands);
         [commands commit];
         maintain_residency_on_present(a->frame);
+        trim_private_scratch();
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -2467,7 +2516,7 @@ static int lift_readonly(u64 va, u64 len)
 
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
-struct wrap_args { u64 va, len, ok, handle, gpu; };
+struct wrap_args { u64 va, len, ok, handle, gpu, allocated_bytes; };
 enum { WRAP_RETRIES = 2 };
 static NTSTATUS wrap(void *p)
 {
@@ -2501,9 +2550,10 @@ static NTSTATUS wrap(void *p)
             return 0;
         }
         b.label = WRAP_LABEL;
-        make_resident_wrap(b);
+        make_resident_recent(b);
         atomic_fetch_add(&res_wrap_cnt, 1);
-        atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
+        a->allocated_bytes = (u64)b.allocatedSize;
+        atomic_fetch_add(&res_wrap_bytes, a->allocated_bytes);
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->ok = 1;
@@ -3614,26 +3664,84 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     return mode < 4 ? made[mode] : nil;
 }
 
-// Serial-ring pool of private scratch MTLBuffers (never overwritten while in-flight on GPU).
+// Reusable depth-sync and rectangle-expansion buffers, guarded by submit_lock.
+#define PRIVATE_SCRATCH_SLOTS 16
+static __strong id<MTLBuffer> rect_ring_buf[PRIVATE_SCRATCH_SLOTS], depth_ring_buf[PRIVATE_SCRATCH_SLOTS];
+static u64 rect_ring_serial[PRIVATE_SCRATCH_SLOTS], depth_ring_serial[PRIVATE_SCRATCH_SLOTS];
+static u64 rect_ring_used_ns[PRIVATE_SCRATCH_SLOTS], depth_ring_used_ns[PRIVATE_SCRATCH_SLOTS];
+
+static int scratch_should_release(u64 serial, u64 completed, u64 last_use, u64 now, int pressure, int over_budget)
+{
+    if (serial > completed || now < last_use) return 0;
+    u64 idle = now - last_use;
+    return idle >= 2 * NSEC_PER_SEC || (pressure && over_budget && idle >= 250 * NSEC_PER_MSEC);
+}
+
+static u64 trim_private_ring(__strong id<MTLBuffer> *ring, const u64 *serials, const u64 *used_ns,
+                             u64 completed, u64 now, int pressure, u64 budget)
+{
+    u64 kept = 0, released = 0;
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
+        id<MTLBuffer> buffer = ring[i];
+        if (!buffer || serials[i] > completed) continue;
+        u64 bytes = buffer.allocatedSize;
+        if (scratch_should_release(serials[i], completed, used_ns[i], now, pressure,
+                                   kept >= budget || bytes > budget - kept)) {
+            ring[i] = nil;
+            released += bytes;
+        } else {
+            kept += bytes;
+        }
+    }
+    return released;
+}
+
+static void trim_private_scratch(void)
+{
+    static u64 last_check;
+    u64 now = now_ns();
+    if (now - last_check < 250 * NSEC_PER_MSEC) return;
+    last_check = now;
+    u64 completed = event.signaledValue;
+    u64 working_set = device.recommendedMaxWorkingSetSize;
+    u64 allocated = working_set ? device.currentAllocatedSize : 0;
+    if (allocated_bytes_word) atomic_store_explicit(allocated_bytes_word, allocated, memory_order_relaxed);
+    int pressure = working_set && allocated >= working_set - working_set / 20;
+    u64 released = trim_private_ring(rect_ring_buf, rect_ring_serial, rect_ring_used_ns,
+                                     completed, now, pressure, 16ull << 20)
+                 + trim_private_ring(depth_ring_buf, depth_ring_serial, depth_ring_used_ns,
+                                     completed, now, pressure, 64ull << 20);
+    if (released && stats_enabled())
+        fprintf(stderr, "macbox_metal: released %llu MiB of completed private scratch (pressure=%d)\n",
+                released >> 20, pressure);
+}
+
+// Reuse the tightest completed buffer that fits, preserving the large ones
+// for jobs that need them. In-flight buffers are never reused or trimmed.
 static id<MTLBuffer> acquire_private_scratch(
-    __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
+    __strong id<MTLBuffer> *ring, u64 *serials, u64 *used_ns,
     u64 bytes, u64 done_serial, int *out_slot)
 {
     *out_slot = -1;
-    for (int i = 0; i < cap_slots; i++) {
-        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes) {
-            *out_slot = i;
-            return ring[i];
-        }
+    int best = -1;
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
+        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes
+            && (best < 0 || ring[i].length < ring[best].length)) best = i;
+    }
+    if (best >= 0) {
+        used_ns[best] = now_ns();
+        *out_slot = best;
+        return ring[best];
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want
                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
-    for (int i = 0; i < cap_slots; i++) {
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
         if (!ring[i] || serials[i] <= done_serial) {
             ring[i] = next;
+            used_ns[i] = now_ns();
             *out_slot = i;
             break;
         }
@@ -3834,19 +3942,8 @@ static id<MTLTexture> mfx_exp;
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 static int mfx_temporal_allowed(void)
 {
-    static _Atomic int known = -1;
-    int v = atomic_load(&known);
-    if (v < 0) {
-        uint32_t flags = 0;
-        int ok = csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
-        int expect = -1;
-        if (atomic_compare_exchange_strong(&known, &expect, ok) && !ok)
-            fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off and spatial is used: this process has no valid code signature, "
-                            "so the Neural Engine refuses the temporal scaler and the GPU would time out. The title still jitters its frames for temporal, "
-                            "so the image shimmers. Run ./setup.sh to sign Wine's loader, or set MACBOX_FIDELITYFX_METALFX=spatial for a steady image.\n");
-        v = ok;
-    }
-    return v;
+    uint32_t flags = 0;
+    return csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
 }
 
 static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage req_usage, NSMutableArray *cb_retain)
@@ -4172,6 +4269,7 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
     static _Atomic u64 said, said_code1;
+    trace_buffer_oom(done, "submit", serial, 0);
     NSError *e = done.error;
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
@@ -4448,8 +4546,7 @@ static NTSTATUS submit(void *p)
             }
             i += l;
         }
-        static u64 rect_ring_serial[16], depth_ring_serial[16];
-        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
+        trim_private_scratch();
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
@@ -4457,10 +4554,10 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
-            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
+            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, rect_ring_used_ns, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
-            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
+            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, depth_ring_used_ns, sync_depth_max_bytes, done_serial, &depth_slot)
             : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
@@ -5698,8 +5795,7 @@ static NTSTATUS submit(void *p)
                 }
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
-                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
-                    && mfx_temporal_allowed()) {
+                if (umode == 0 && depth_tex && motion_tex && mfx_temporal_supported) {
                     // MetalFX temporal auto-exposure blacks out or corrupts frames whenever
                     // the HDR color buffer contains a +Inf texel; prefer an explicit 1x1
                     // R16Float exposure texture (title's or constant 1.0) unless opted in.
@@ -5837,6 +5933,7 @@ static NTSTATUS submit(void *p)
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "temporal-upscale", 0, 0);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory("a MetalFX temporal GPU error");
@@ -5983,6 +6080,7 @@ static NTSTATUS submit(void *p)
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "spatial-upscale", 0, 0);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -6117,6 +6215,7 @@ static NTSTATUS submit(void *p)
                                 (void)fg;
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "frame-interpolation", 0, 0);
                                     static _Atomic u64 fg_err_said;
                                     if (atomic_fetch_add(&fg_err_said, 1) < 8) {
                                         say_memory("a MetalFX frame interpolator GPU error");
@@ -6670,6 +6769,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     int is_rt_small = is_rt && sa.size <= RT_SMALL_MAX_ALLOC;
     int is_small = !is_rt && sa.size <= TEX_SMALL_MAX_ALLOC;
+    // Pack small textures into the existing small heaps to limit the number
+    // of residency entries. Larger textures can retire individually.
+    if (private_texture_heaps == TEXTURE_HEAPS_SMALL && !is_small && !is_rt_small) return nil;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
@@ -6744,14 +6846,18 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        int is_private = a->storage == MTLStorageModePrivate;
+        if (is_private && private_texture_heaps != TEXTURE_HEAPS_NONE) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
         if (!pooled) {
-            make_resident(t);
+            // Use the existing recent set for standalone private textures.
+            // An idle texture can leave residency without retaining its heap.
+            if (is_private && private_texture_heaps != TEXTURE_HEAPS_ALL) make_resident_recent(t);
+            else make_resident(t);
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
@@ -6889,7 +6995,7 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
 // `flags & 1`, for overwrite-only staging/copy buffers) for backing a
 // physical-page section or staging chunk, made resident (directly or via its heap).
-struct new_buffer_args { u64 len, flags, ok, handle, gpu, cpu; };
+struct new_buffer_args { u64 len, flags, ok, handle, gpu, cpu, allocated_bytes, pooled; };
 static NTSTATUS make_buffer(void *p)
 {
     struct new_buffer_args *a = p;
@@ -6957,6 +7063,8 @@ static NTSTATUS make_buffer(void *p)
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
+        a->allocated_bytes = (u64)b.allocatedSize;
+        a->pooled = pooled;
         a->ok = 1;
     }
     return 0;

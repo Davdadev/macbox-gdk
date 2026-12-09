@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+pub(crate) mod buffer_trace;
 pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod memory;
@@ -50,6 +51,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Metal {
     bridge: Bridge,
     presenting: Mutex<Presenting>,
+    pub(crate) temporal_upscaling: bool,
 }
 
 /// The Metal backend, made on first use; `None` when the bridge or the
@@ -75,6 +77,16 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn auto_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_METAL_AUTO_TRIM"))
+}
+
+pub(crate) fn allocated_bytes() -> u64 {
+    ALLOCATED_BYTES.load(Ordering::Relaxed)
+}
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
@@ -107,6 +119,9 @@ fn make() -> Result<Metal, String> {
         name: [0; 64],
         err: [0; 128],
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
+        temporal_upscaling: 0,
+        allocated_bytes: if auto_trim_enabled() || buffer_trace::enabled() { ALLOCATED_BYTES.as_ptr() as u64 } else { 0 },
+        oom_count: if buffer_trace::enabled() { buffer_trace::OOMS.as_ptr() as u64 } else { 0 },
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -147,7 +162,12 @@ fn make() -> Result<Metal, String> {
         });
         tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
     }
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    buffer_trace::start();
+    Ok(Metal {
+        bridge,
+        presenting: Mutex::new(Presenting::default()),
+        temporal_upscaling: init.temporal_upscaling != 0,
+    })
 }
 
 struct UnixWatch {
@@ -273,11 +293,22 @@ pub(crate) struct Object {
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
+    #[track_caller]
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
         let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
-        (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
+        if a.ok == 0 {
+            return None;
+        }
+        buffer_trace::wrapped(
+            a.handle,
+            va as usize,
+            len,
+            a.allocated_bytes,
+            std::panic::Location::caller(),
+        );
+        Some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 
     /// Pins `[va, va + len)` into wired physical RAM via `mlock`, respecting
@@ -322,7 +353,11 @@ impl Metal {
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
+        if a.ok == 0 || a.cpu == 0 {
+            return None;
+        }
+        buffer_trace::shared(a.handle, len, a.allocated_bytes, a.pooled != 0);
+        Some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
             cpu: a.cpu as usize,
@@ -331,9 +366,13 @@ impl Metal {
 
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
+        let section = buffer_trace::before_release(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
+        if let Some(section) = section {
+            section.log(self.completed());
+        }
     }
 
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and

@@ -61,6 +61,11 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
+| `MACBOX_METAL_TEX_HEAPS=0\|small\|1` | Use standalone private textures (`0`), pool only small private textures (`small`, up to 512 KiB of aligned storage), or use the existing heap pools (`1`, default). The `small` mode reduces residency entries and lets large textures retire individually. All modes use the same texture formats and dimensions. |
+| `MACBOX_METAL_TRIM_FILE=<path>` | Opt in to live cache cleanup. While the title runs, `touch` this file in another Terminal window. The background worker releases idle upload buffers and queues unused reloadable textures, depth planes and typed views for normal GPU-safe retirement. The `Metal idle cache cleanup` log reports what it found. |
+| `MACBOX_METAL_AUTO_TRIM=1` | Opt in to automatic cleanup of old reloadable textures when device allocation approaches the recommended working set. The worker checks every two seconds and queues textures idle for at least five seconds in bounded batches. Active references and GPU-written textures stay in place. Look for `Metal automatic texture cleanup` in the info log. |
+| `MACBOX_METAL_LAZY_GRAPHICS_WRAPS=1` | Experimental. Wait to create a Metal buffer for a new, 64 KiB-aligned graphics allocation of at least 128 MiB until a buffer or root binding needs it or its pages are named for GPU access. The first user gets a contiguous view of the entire allocation. MacBox logs each deferral and promotion at info level. Disabled by default. |
+| `MACBOX_METAL_BUFFER_TRACE=1` | With `MACBOX_LOG=info`, trace physical-section aliases, pinned submissions, and retirement on the native Metal backend. Disabled by default. |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE=1` | Sweep a large placed-texture descriptor cache shard again only after it grows. Frame summaries with Metal stats report the sweep count and combined CPU milliseconds spent sweeping per rendered frame. Off by default. |
 | `MACBOX_METAL_CLEAN_VERIFY=1\|alternate` | Check previously zero texture pages against zero bytes before computing their hash, and skip upload planning after unchanged rechecks of fully initialized views. `alternate` repeats 30-second off/on/on/off blocks from the first presentation. A summary with `fast_verify_frames` between zero and `verify_frames` spans a transition. |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
@@ -84,6 +89,14 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+
+### Reading the Metal buffer trace
+
+Search the log for `Metal buffer trace`. The trace takes a snapshot every five seconds and on the next diagnostic poll after an out-of-memory error. Native callbacks log each Metal command-buffer OOM with a count, source, available serial or frame, and Metal allocation totals sampled in the callback. Snapshots include the previous and current OOM counts so a burst can be matched to its individual errors.
+
+Each physical section has a run-local ID and reports its backing size, allocation size, live alias count, and union of mapped backing bytes. Overlapping or repeated aliases count once in `unique_bytes`. `pooled` means the section shares a resident heap. Summing pooled sections does not measure the entire heap's residency. The snapshot also lists the eight largest bridge-created standalone and wrapped buffers. The wrapped rows include the allocation call site, the most recent pinned batch, and `named_bytes` sampled from the page-table bitmap. Named bytes measure exposure through the page table. Explicit buffer bindings and future shader accesses can use other bytes. When a no-copy wrap overlaps a known physical alias at creation, its `known_backings` entries pair the physical ID with the bytes covered in that section. Unknown aliases may still overlap, so treat native allocation totals as accounting totals.
+
+`last_pinned_serial` is the most recent submitted batch observed through recorded or re-resolved pins. Indirect descriptor and page-table references may have no pin. An unmap's FIFO token covers submissions already queued when the alias was removed. Completion reports that the tracked work finished, which can include failed GPU work. The release message records when the bridge dropped its owned reference. Metal can still retain the resource or defer the residency commit beyond that point.
 
 ## Controllers & Keyboard/Mouse
 
