@@ -967,7 +967,7 @@ static void unmake_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
-static void make_resident_wrap(id<MTLAllocation> allocation)
+static void make_resident_recent(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
     [residency_recent addAllocation:allocation];
@@ -1098,6 +1098,7 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 static void mfx_fg_init(void);
 static int mfx_temporal_allowed(void);
 static int mfx_temporal_supported;
+static int private_texture_heaps = 1;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -1112,6 +1113,10 @@ static NTSTATUS init(void *p)
             return 0;
         }
         if (!device) {
+            const char *tex_heaps = getenv("MACBOX_METAL_TEX_HEAPS");
+            private_texture_heaps = !tex_heaps || strcmp(tex_heaps, "0") != 0;
+            if (!private_texture_heaps)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_TEX_HEAPS=0: using standalone private textures\n");
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
@@ -2514,7 +2519,7 @@ static NTSTATUS wrap(void *p)
             return 0;
         }
         b.label = WRAP_LABEL;
-        make_resident_wrap(b);
+        make_resident_recent(b);
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
         a->handle = hand_out(b);
@@ -6800,14 +6805,18 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        int standalone = a->storage == MTLStorageModePrivate && !private_texture_heaps;
+        if (a->storage == MTLStorageModePrivate && !standalone) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
         if (!pooled) {
-            make_resident(t);
+            // Use the existing recent set for standalone private textures.
+            // An idle texture can leave residency without retaining its heap.
+            if (standalone) make_resident_recent(t);
+            else make_resident(t);
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
