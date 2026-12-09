@@ -1826,6 +1826,7 @@ fn start_reap_worker() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
+            let mut pressure_trim = super::auto_trim_enabled().then(reap_work::PressureTrim::default);
             let mut trim_request = std::env::var_os("MACBOX_METAL_TRIM_FILE")
                 .filter(|path| !path.is_empty())
                 .map(|path| {
@@ -1929,6 +1930,19 @@ fn start_reap_worker() {
                 }
                 if work & reap_work::BURIED_PINS != 0 {
                     crate::list::metal::release_buried_segment_pins();
+                }
+                if !trim && let Some(policy) = &mut pressure_trim {
+                    let allocated_bytes = super::allocated_bytes();
+                    let working_set_bytes = super::working_set();
+                    if let Some(last_frame) = policy.cutoff(Instant::now(), frame, allocated_bytes, working_set_bytes) {
+                        let (textures, texture_bytes_queued) = super::texture::trim_cold_textures(last_frame);
+                        if textures != 0 {
+                            tracing::info!(
+                                textures, texture_bytes_queued, allocated_bytes, working_set_bytes,
+                                "Metal automatic texture cleanup"
+                            );
+                        }
+                    }
                 }
             }
         });

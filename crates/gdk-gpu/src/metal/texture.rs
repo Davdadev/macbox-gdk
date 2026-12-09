@@ -645,17 +645,38 @@ pub(crate) fn evict_unused(frame: u64) {
 /// Drop cache-owned textures that can be rebuilt from title memory, and idle
 /// depth planes. Their handles still go through the normal deferred release.
 pub(crate) fn trim_idle_textures() -> (usize, usize, u64) {
+    let (textures, cached_bytes) = trim_reloadable_textures(u64::MAX, u64::MAX, usize::MAX);
+    let planes = std::mem::take(&mut *DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    let plane_bytes: u64 = planes.iter().map(|plane| plane.est_bytes).sum();
+    (textures, planes.len(), cached_bytes.saturating_add(plane_bytes))
+}
+
+/// Pace automatic eviction so a single pass cannot empty whole shards and
+/// cause a large upload burst as the title moves between areas.
+pub(crate) fn trim_cold_textures(last_frame: u64) -> (usize, u64) {
+    trim_reloadable_textures(last_frame, 128 << 20, 256)
+}
+
+fn trim_reloadable_textures(last_frame: u64, byte_budget: u64, texture_budget: usize) -> (usize, u64) {
     let mut removed = Vec::new();
+    let mut cached_bytes = 0u64;
     for shard in &TEXTURES {
+        if cached_bytes >= byte_budget || removed.len() >= texture_budget {
+            break;
+        }
         let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
         let Some(map) = guard.as_mut() else { continue };
         let mut index = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|key, texture| {
-            if !crate::reap_work::may_trim_texture(
-                texture.pinned(),
-                texture.live_slots.load(Ordering::Acquire),
-                Arc::strong_count(texture),
-            ) {
+            if cached_bytes >= byte_budget
+                || removed.len() >= texture_budget
+                || texture.last_used.load(Ordering::Relaxed) > last_frame
+                || !crate::reap_work::may_trim_texture(
+                    texture.pinned(),
+                    texture.live_slots.load(Ordering::Acquire),
+                    Arc::strong_count(texture),
+                )
+            {
                 return true;
             }
             if let Some(by) = index.as_mut()
@@ -667,11 +688,11 @@ pub(crate) fn trim_idle_textures() -> (usize, usize, u64) {
                 }
             }
             texture.evicted.store(true, Ordering::Release);
+            cached_bytes = cached_bytes.saturating_add(texture.est_bytes);
             removed.push(Arc::clone(texture));
             false
         });
     }
-    let cached_bytes: u64 = removed.iter().map(|texture| texture.est_bytes).sum();
     if !removed.is_empty() {
         TOTAL_TEX_BYTES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| Some(bytes.saturating_sub(cached_bytes)))
@@ -679,9 +700,7 @@ pub(crate) fn trim_idle_textures() -> (usize, usize, u64) {
         enqueue_pending_detach(removed.iter().filter_map(|texture| texture.take_tracked()));
     }
 
-    let planes = std::mem::take(&mut *DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()));
-    let plane_bytes: u64 = planes.iter().map(|plane| plane.est_bytes).sum();
-    (removed.len(), planes.len(), cached_bytes.saturating_add(plane_bytes))
+    (removed.len(), cached_bytes)
 }
 
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).

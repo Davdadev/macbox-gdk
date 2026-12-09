@@ -1,5 +1,6 @@
 //! Work queued for the Metal cache reaper and its optional manual trigger.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +29,50 @@ pub(crate) fn due(frame: u64, pressure: bool, buried_pins: bool) -> u8 {
 
 pub(crate) fn may_trim_texture(pinned: bool, live_slots: usize, owners: usize) -> bool {
     !pinned && live_slots == 0 && owners == 1
+}
+
+const PRESSURE_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_AGE: Duration = Duration::from_secs(5);
+
+/// Map elapsed idle time back to frame IDs without putting a clock read on
+/// every texture access. A low frame rate therefore cannot keep old entries
+/// warm for minutes by itself.
+#[derive(Default)]
+pub(crate) struct PressureTrim {
+    frames: VecDeque<(Instant, u64)>,
+}
+
+impl PressureTrim {
+    pub(crate) fn cutoff(
+        &mut self,
+        now: Instant,
+        frame: u64,
+        allocated: u64,
+        working_set: u64,
+    ) -> Option<u64> {
+        if self
+            .frames
+            .back()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) < PRESSURE_INTERVAL)
+        {
+            return None;
+        }
+        let mut old_frame = None;
+        while self
+            .frames
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_duration_since(at) >= IDLE_AGE)
+        {
+            old_frame = self.frames.pop_front().map(|(_, frame)| frame);
+        }
+        self.frames.push_back((now, frame));
+        if working_set == 0 || allocated < working_set - working_set / 12 {
+            return None;
+        }
+        old_frame
+            .map(|old| old.min(frame.saturating_sub(1)))
+            .filter(|&old| old > 0)
+    }
 }
 
 pub(crate) const TRIM_POLL: Duration = Duration::from_secs(1);
@@ -92,6 +137,39 @@ mod tests {
         assert!(!may_trim_texture(true, 0, 1));
         assert!(!may_trim_texture(false, 1, 1));
         assert!(!may_trim_texture(false, 0, 2));
+    }
+
+    #[test]
+    fn pressure_trims_old_frames_even_when_play_is_slow() {
+        let start = Instant::now();
+        let mut trim = PressureTrim::default();
+        let mut sample = |seconds, frame, allocated, capacity| {
+            trim.cutoff(
+                start + Duration::from_secs(seconds),
+                frame,
+                allocated,
+                capacity,
+            )
+        };
+        assert_eq!(sample(0, 1, 50, 120), None);
+        assert_eq!(sample(2, 5, 115, 120), None);
+        assert_eq!(sample(4, 9, 115, 120), None);
+        assert_eq!(sample(6, 13, 115, 120), Some(1));
+        assert_eq!(sample(7, 14, 115, 120), None);
+        assert_eq!(sample(8, 16, 109, 120), None);
+        assert_eq!(sample(10, 20, 110, 120), Some(9));
+        assert_eq!(sample(12, 24, 115, 0), None);
+    }
+
+    #[test]
+    fn pressure_does_not_trim_the_current_frame_after_a_pause() {
+        let start = Instant::now();
+        let mut trim = PressureTrim::default();
+        assert_eq!(trim.cutoff(start, 42, 115, 120), None);
+        assert_eq!(
+            trim.cutoff(start + Duration::from_secs(10), 42, 115, 120),
+            Some(41)
+        );
     }
 
     #[test]

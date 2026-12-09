@@ -76,6 +76,16 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn auto_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_METAL_AUTO_TRIM"))
+}
+
+pub(crate) fn allocated_bytes() -> u64 {
+    ALLOCATED_BYTES.load(Ordering::Relaxed)
+}
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
@@ -109,6 +119,7 @@ fn make() -> Result<Metal, String> {
         err: [0; 128],
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
         temporal_upscaling: 0,
+        allocated_bytes: if auto_trim_enabled() { ALLOCATED_BYTES.as_ptr() as u64 } else { 0 },
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };

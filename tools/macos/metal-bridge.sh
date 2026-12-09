@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 26
+#define ABI 27
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1102,7 +1102,8 @@ static int private_texture_heaps = 1;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling; };
+static _Atomic u64 *allocated_bytes_word;
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling, allocated_bytes; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1170,6 +1171,7 @@ static NTSTATUS init(void *p)
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
         a->temporal_upscaling = mfx_temporal_supported;
+        allocated_bytes_word = (_Atomic u64 *)(uintptr_t)a->allocated_bytes;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -3672,7 +3674,9 @@ static void trim_private_scratch(void)
     last_check = now;
     u64 completed = event.signaledValue;
     u64 working_set = device.recommendedMaxWorkingSetSize;
-    int pressure = working_set && device.currentAllocatedSize >= working_set - working_set / 20;
+    u64 allocated = working_set ? device.currentAllocatedSize : 0;
+    if (allocated_bytes_word) atomic_store_explicit(allocated_bytes_word, allocated, memory_order_relaxed);
+    int pressure = working_set && allocated >= working_set - working_set / 20;
     u64 released = trim_private_ring(rect_ring_buf, rect_ring_serial, rect_ring_used_ns,
                                      completed, now, pressure, 16ull << 20)
                  + trim_private_ring(depth_ring_buf, depth_ring_serial, depth_ring_used_ns,
