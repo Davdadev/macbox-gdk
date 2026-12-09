@@ -72,6 +72,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(any(windows, test))]
+mod discard_hints;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.

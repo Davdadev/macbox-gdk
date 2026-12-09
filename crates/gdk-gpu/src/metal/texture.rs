@@ -1396,6 +1396,15 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of(memory as usize, &desc, 0)
 }
 
+/// The existing Metal texture for a discard hint. A discard alone must not
+/// allocate a texture, promote its mips or count as a GPU use.
+pub(crate) fn cached_texture(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let key = texture_key(memory as u64, &desc)?;
+    let map = texture_shard(memory as usize).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&key).cloned()
+}
+
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
@@ -1531,12 +1540,16 @@ fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     false
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
+fn texture_key(memory: u64, desc: &ResourceDesc) -> Option<(MemoryKey, u64)> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    Some((crate::resource::memory_key(memory, desc)?, class))
+}
+
+fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
+    let key = texture_key(memory as u64, desc)?;
     let needed = usage_for(desc);
     let shard = texture_shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.

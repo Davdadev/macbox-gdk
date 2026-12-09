@@ -50,6 +50,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Metal {
     bridge: Bridge,
     presenting: Mutex<Presenting>,
+    pub(crate) temporal_upscaling: bool,
 }
 
 /// The Metal backend, made on first use; `None` when the bridge or the
@@ -107,6 +108,7 @@ fn make() -> Result<Metal, String> {
         name: [0; 64],
         err: [0; 128],
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
+        temporal_upscaling: 0,
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -147,7 +149,11 @@ fn make() -> Result<Metal, String> {
         });
         tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
     }
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    Ok(Metal {
+        bridge,
+        presenting: Mutex::new(Presenting::default()),
+        temporal_upscaling: init.temporal_upscaling != 0,
+    })
 }
 
 struct UnixWatch {

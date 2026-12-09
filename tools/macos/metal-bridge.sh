@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1028,6 +1028,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 }
 
 static void prune_empty_tex_heaps(void);
+static void trim_private_scratch(void);
 static void maintain_residency_on_present(u64 frame)
 {
     os_unfair_lock_lock(&residency_lock);
@@ -1088,10 +1089,12 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 }
 
 static void mfx_fg_init(void);
+static int mfx_temporal_allowed(void);
+static int mfx_temporal_supported;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1141,6 +1144,7 @@ static NTSTATUS init(void *p)
             init_cache(a->cache, a->archive_write != 0);
             os_health_init();
             mfx_fg_init();
+            mfx_temporal_supported = device && [MTLFXTemporalScalerDescriptor supportsDevice:device] && mfx_temporal_allowed();
         }
         if (!device || !queue || !event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1153,6 +1157,7 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        a->temporal_upscaling = mfx_temporal_supported;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -2412,6 +2417,7 @@ static NTSTATUS present(void *p)
         attach_residency(commands);
         [commands commit];
         maintain_residency_on_present(a->frame);
+        trim_private_scratch();
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -3614,26 +3620,82 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     return mode < 4 ? made[mode] : nil;
 }
 
-// Serial-ring pool of private scratch MTLBuffers (never overwritten while in-flight on GPU).
+// Reusable depth-sync and rectangle-expansion buffers, guarded by submit_lock.
+#define PRIVATE_SCRATCH_SLOTS 16
+static __strong id<MTLBuffer> rect_ring_buf[PRIVATE_SCRATCH_SLOTS], depth_ring_buf[PRIVATE_SCRATCH_SLOTS];
+static u64 rect_ring_serial[PRIVATE_SCRATCH_SLOTS], depth_ring_serial[PRIVATE_SCRATCH_SLOTS];
+static u64 rect_ring_used_ns[PRIVATE_SCRATCH_SLOTS], depth_ring_used_ns[PRIVATE_SCRATCH_SLOTS];
+
+static int scratch_should_release(u64 serial, u64 completed, u64 last_use, u64 now, int pressure, int over_budget)
+{
+    if (serial > completed || now < last_use) return 0;
+    u64 idle = now - last_use;
+    return idle >= 2 * NSEC_PER_SEC || (pressure && over_budget && idle >= 250 * NSEC_PER_MSEC);
+}
+
+static u64 trim_private_ring(__strong id<MTLBuffer> *ring, const u64 *serials, const u64 *used_ns,
+                             u64 completed, u64 now, int pressure, u64 budget)
+{
+    u64 kept = 0, released = 0;
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
+        id<MTLBuffer> buffer = ring[i];
+        if (!buffer || serials[i] > completed) continue;
+        u64 bytes = buffer.allocatedSize;
+        if (scratch_should_release(serials[i], completed, used_ns[i], now, pressure,
+                                   kept >= budget || bytes > budget - kept)) {
+            ring[i] = nil;
+            released += bytes;
+        } else {
+            kept += bytes;
+        }
+    }
+    return released;
+}
+
+static void trim_private_scratch(void)
+{
+    static u64 last_check;
+    u64 now = now_ns();
+    if (now - last_check < 250 * NSEC_PER_MSEC) return;
+    last_check = now;
+    u64 completed = event.signaledValue;
+    u64 working_set = device.recommendedMaxWorkingSetSize;
+    int pressure = working_set && device.currentAllocatedSize >= working_set - working_set / 20;
+    u64 released = trim_private_ring(rect_ring_buf, rect_ring_serial, rect_ring_used_ns,
+                                     completed, now, pressure, 16ull << 20)
+                 + trim_private_ring(depth_ring_buf, depth_ring_serial, depth_ring_used_ns,
+                                     completed, now, pressure, 64ull << 20);
+    if (released && stats_enabled())
+        fprintf(stderr, "macbox_metal: released %llu MiB of completed private scratch (pressure=%d)\n",
+                released >> 20, pressure);
+}
+
+// Reuse the tightest completed buffer that fits, preserving the large ones
+// for jobs that need them. In-flight buffers are never reused or trimmed.
 static id<MTLBuffer> acquire_private_scratch(
-    __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
+    __strong id<MTLBuffer> *ring, u64 *serials, u64 *used_ns,
     u64 bytes, u64 done_serial, int *out_slot)
 {
     *out_slot = -1;
-    for (int i = 0; i < cap_slots; i++) {
-        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes) {
-            *out_slot = i;
-            return ring[i];
-        }
+    int best = -1;
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
+        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes
+            && (best < 0 || ring[i].length < ring[best].length)) best = i;
+    }
+    if (best >= 0) {
+        used_ns[best] = now_ns();
+        *out_slot = best;
+        return ring[best];
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want
                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
-    for (int i = 0; i < cap_slots; i++) {
+    for (int i = 0; i < PRIVATE_SCRATCH_SLOTS; i++) {
         if (!ring[i] || serials[i] <= done_serial) {
             ring[i] = next;
+            used_ns[i] = now_ns();
             *out_slot = i;
             break;
         }
@@ -3834,19 +3896,8 @@ static id<MTLTexture> mfx_exp;
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 static int mfx_temporal_allowed(void)
 {
-    static _Atomic int known = -1;
-    int v = atomic_load(&known);
-    if (v < 0) {
-        uint32_t flags = 0;
-        int ok = csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
-        int expect = -1;
-        if (atomic_compare_exchange_strong(&known, &expect, ok) && !ok)
-            fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off and spatial is used: this process has no valid code signature, "
-                            "so the Neural Engine refuses the temporal scaler and the GPU would time out. The title still jitters its frames for temporal, "
-                            "so the image shimmers. Run ./setup.sh to sign Wine's loader, or set MACBOX_FIDELITYFX_METALFX=spatial for a steady image.\n");
-        v = ok;
-    }
-    return v;
+    uint32_t flags = 0;
+    return csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
 }
 
 static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage req_usage, NSMutableArray *cb_retain)
@@ -4448,8 +4499,7 @@ static NTSTATUS submit(void *p)
             }
             i += l;
         }
-        static u64 rect_ring_serial[16], depth_ring_serial[16];
-        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
+        trim_private_scratch();
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
@@ -4457,10 +4507,10 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
-            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
+            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, rect_ring_used_ns, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
-            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
+            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, depth_ring_used_ns, sync_depth_max_bytes, done_serial, &depth_slot)
             : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
@@ -5698,8 +5748,7 @@ static NTSTATUS submit(void *p)
                 }
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
-                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
-                    && mfx_temporal_allowed()) {
+                if (umode == 0 && depth_tex && motion_tex && mfx_temporal_supported) {
                     // MetalFX temporal auto-exposure blacks out or corrupts frames whenever
                     // the HDR color buffer contains a +Inf texel; prefer an explicit 1x1
                     // R16Float exposure texture (title's or constant 1.0) unless opted in.

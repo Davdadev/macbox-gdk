@@ -75,3 +75,8 @@ pub fn spatial_upscale(list: *const Object, src: *const Object, dst: *const Obje
 pub fn temporal_upscale(list: *const Object, desc: &TemporalUpscale) -> bool {
     crate::metal::on() && crate::list::metal::temporal_upscale(list, desc)
 }
+
+/// Whether the native Metal device and Wine process support the temporal scaler.
+pub fn supports_temporal_upscaling() -> bool {
+    crate::metal::on() && crate::metal::metal().is_some_and(|m| m.temporal_upscaling)
+}
