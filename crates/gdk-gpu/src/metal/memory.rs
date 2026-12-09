@@ -1313,6 +1313,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
+            super::buffer_trace::mapped(handle, at, base_offset, len);
             WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
             WRAP_EPOCH.fetch_add(1, Ordering::Release);
             if adj_touched {
@@ -1356,6 +1357,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
+        super::buffer_trace::mapped(handle, at, base_offset, len);
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
@@ -1558,7 +1560,9 @@ pub(crate) fn bury(handle: super::Handle) {
     {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
-        if state.counts.contains_key(&handle) {
+        let waits_for_pins = state.counts.contains_key(&handle);
+        super::buffer_trace::release_queued(handle, waits_for_pins);
+        if waits_for_pins {
             state.buried.insert(handle);
             return;
         }
@@ -1611,6 +1615,10 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    pub(super) fn handles(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.handles.iter().copied()
+    }
+
     /// Returns `true` when no handles are currently pinned by this set.
     pub(crate) fn is_empty(&self) -> bool {
         self.handles.is_empty()
@@ -2174,6 +2182,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
 fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
+    let trace = super::buffer_trace::enabled();
+    let mut unmapped = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
@@ -2237,11 +2247,15 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             let w_len = w.len;
             if w.owned {
                 removed.wraps.push(w);
+            } else if trace {
+                unmapped.push(start);
             }
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
     }
     note_removed_wraps(&removed_wrap_ids);
+    let retire_token = if removed.needs_wait && !unmapped.is_empty() { super::queue::pending_token() } else { 0 };
+    super::buffer_trace::unmapped(&unmapped, retire_token);
     removed
 }
 

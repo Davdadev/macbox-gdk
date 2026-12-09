@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +180,8 @@ pub(crate) struct NewBufferArgs {
     pub(crate) handle: u64,
     pub(crate) gpu: u64,
     pub(crate) cpu: u64,
+    pub(crate) allocated_bytes: u64,
+    pub(crate) pooled: u64,
 }
 
 /// A typed buffer view: a texture buffer over a buffer (`make_buffer_view`).
@@ -237,6 +239,8 @@ pub(crate) struct InitArgs {
     pub(crate) temporal_upscaling: u64,
     /// Optional PE word the library updates with the device's allocated bytes.
     pub(crate) allocated_bytes: u64,
+    /// Optional PE counter for native command-buffer out-of-memory errors.
+    pub(crate) oom_count: u64,
 }
 
 #[repr(C)]
@@ -272,6 +276,7 @@ pub(crate) struct WrapArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) gpu: u64,
+    pub(crate) allocated_bytes: u64,
 }
 
 #[repr(C)]

@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -493,6 +493,22 @@ static u64 last_serial;
 // ended in an error.
 static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
+static _Atomic u64 *oom_word;
+
+static void trace_buffer_oom(id<MTLCommandBuffer> done, const char *source, u64 serial, u64 frame)
+{
+    if (!oom_word) return;
+    NSError *error = done.error;
+    if (error.code != MTLCommandBufferErrorOutOfMemory ||
+        ![error.domain isEqualToString:MTLCommandBufferErrorDomain]) return;
+    u64 count = atomic_fetch_add_explicit(oom_word, 1, memory_order_release) + 1;
+    fprintf(stderr, "Metal buffer trace OOM count=%llu source=%s serial=%llu frame=%llu "
+            "completed_serial=%llu allocated_bytes=%llu working_set_bytes=%llu "
+            "standalone_bytes=%llu wrap_bytes=%llu\n",
+            count, source, serial, frame, atomic_load(completion_word),
+            (u64)device.currentAllocatedSize, (u64)device.recommendedMaxWorkingSetSize,
+            atomic_load(&res_sbuf_bytes), atomic_load(&res_wrap_bytes));
+}
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
 
@@ -1111,7 +1127,7 @@ static enum texture_heap_mode texture_heap_mode(const char *value)
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 static _Atomic u64 *allocated_bytes_word;
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling, allocated_bytes; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write, temporal_upscaling, allocated_bytes, oom_count; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1181,6 +1197,7 @@ static NTSTATUS init(void *p)
         a->max_samplers = device.maxArgumentBufferSamplerCount;
         a->temporal_upscaling = mfx_temporal_supported;
         allocated_bytes_word = (_Atomic u64 *)(uintptr_t)a->allocated_bytes;
+        oom_word = (_Atomic u64 *)(uintptr_t)a->oom_count;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -2317,10 +2334,12 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                u64 interp_frame = a->frame;
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
+                                        trace_buffer_oom(done, "present-interpolation", 0, interp_frame);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -2426,6 +2445,7 @@ static NTSTATUS present(void *p)
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
+                trace_buffer_oom(done, "present", 0, shown);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
@@ -2496,7 +2516,7 @@ static int lift_readonly(u64 va, u64 len)
 
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
-struct wrap_args { u64 va, len, ok, handle, gpu; };
+struct wrap_args { u64 va, len, ok, handle, gpu, allocated_bytes; };
 enum { WRAP_RETRIES = 2 };
 static NTSTATUS wrap(void *p)
 {
@@ -2532,7 +2552,8 @@ static NTSTATUS wrap(void *p)
         b.label = WRAP_LABEL;
         make_resident_recent(b);
         atomic_fetch_add(&res_wrap_cnt, 1);
-        atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
+        a->allocated_bytes = (u64)b.allocatedSize;
+        atomic_fetch_add(&res_wrap_bytes, a->allocated_bytes);
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->ok = 1;
@@ -4248,6 +4269,7 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
     static _Atomic u64 said, said_code1;
+    trace_buffer_oom(done, "submit", serial, 0);
     NSError *e = done.error;
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
@@ -5911,6 +5933,7 @@ static NTSTATUS submit(void *p)
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "temporal-upscale", 0, 0);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory("a MetalFX temporal GPU error");
@@ -6057,6 +6080,7 @@ static NTSTATUS submit(void *p)
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "spatial-upscale", 0, 0);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -6191,6 +6215,7 @@ static NTSTATUS submit(void *p)
                                 (void)fg;
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    trace_buffer_oom(done, "frame-interpolation", 0, 0);
                                     static _Atomic u64 fg_err_said;
                                     if (atomic_fetch_add(&fg_err_said, 1) < 8) {
                                         say_memory("a MetalFX frame interpolator GPU error");
@@ -6970,7 +6995,7 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
 // `flags & 1`, for overwrite-only staging/copy buffers) for backing a
 // physical-page section or staging chunk, made resident (directly or via its heap).
-struct new_buffer_args { u64 len, flags, ok, handle, gpu, cpu; };
+struct new_buffer_args { u64 len, flags, ok, handle, gpu, cpu, allocated_bytes, pooled; };
 static NTSTATUS make_buffer(void *p)
 {
     struct new_buffer_args *a = p;
@@ -7038,6 +7063,8 @@ static NTSTATUS make_buffer(void *p)
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
+        a->allocated_bytes = (u64)b.allocatedSize;
+        a->pooled = pooled;
         a->ok = 1;
     }
     return 0;

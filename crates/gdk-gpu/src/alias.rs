@@ -862,6 +862,7 @@ impl MetalPhysicalHeap {
             return None;
         }
         let buf = crate::metal::metal()?.new_buffer(len)?;
+        crate::metal::buffer_trace::physical_section(buf.handle);
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
