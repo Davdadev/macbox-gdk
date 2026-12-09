@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
+use crate::reap_work;
 use super::Handle;
 
 /// One wrapped range.
@@ -1809,13 +1811,13 @@ fn drain_deferred_ids() {
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
 struct ReapRequest {
     frame: u64,
-    need_bg: bool,
+    work: u8,
     presents: Vec<(u64, u64)>,
 }
 
 static REAP_WORKER_STATE: Mutex<ReapRequest> = Mutex::new(ReapRequest {
     frame: 0,
-    need_bg: false,
+    work: 0,
     presents: Vec::new(),
 });
 static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -1824,21 +1826,31 @@ fn start_reap_worker() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
+            let mut trim_request = std::env::var_os("MACBOX_METAL_TRIM_FILE")
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    tracing::info!(path = %path.to_string_lossy(), "Metal cache cleanup trigger armed");
+                    reap_work::TrimRequest::new(path.into(), Instant::now())
+                });
             loop {
-                let (frame, need_bg, pending_presents) = {
+                let (frame, work, pending_presents) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if g.need_bg || !g.presents.is_empty() {
-                            let f = g.frame;
-                            let bg = g.need_bg;
-                            g.need_bg = false;
-                            let p = std::mem::take(&mut g.presents);
-                            break (f, bg, p);
+                    while g.work == 0 && g.presents.is_empty() {
+                        if trim_request.is_some() {
+                            let (next, wait) = REAP_WORKER_CV.wait_timeout(g, reap_work::TRIM_POLL)
+                                .unwrap_or_else(|e| e.into_inner());
+                            g = next;
+                            if wait.timed_out() {
+                                break;
+                            }
+                        } else {
+                            g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
+                    (g.frame, std::mem::take(&mut g.work), std::mem::take(&mut g.presents))
                 };
-                if !pending_presents.is_empty()
+                let trim = trim_request.as_mut().is_some_and(|request| request.take(Instant::now()));
+                if (!pending_presents.is_empty() || trim)
                     && let Some(m) = super::metal()
                 {
                     let done = m.completed();
@@ -1898,21 +1910,24 @@ fn start_reap_worker() {
                         }
                     }
                 }
-                if !need_bg || frame == 0 {
-                    continue;
-                }
-                let phase = frame % 30;
-                let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && phase == 15) {
+                if work & reap_work::TEXTURES != 0 {
                     super::texture::evict_unused(frame);
                 }
-                if phase == 10 || (pressure && phase == 25) {
+                if work & reap_work::SPANS != 0 {
                     evict_cold_spans(frame);
                 }
-                if phase == 20 {
-                    crate::descriptor::metal::evict_unused_typed(frame);
+                if work & reap_work::TYPED_VIEWS != 0 || trim {
+                    let typed_views = crate::descriptor::metal::evict_unused_typed(frame, trim);
+                    if trim {
+                        let (textures, depth_planes, texture_bytes_queued) = super::texture::trim_idle_textures();
+                        let upload_bytes_released = super::texture::trim_idle_uploads();
+                        tracing::info!(
+                            textures, depth_planes, typed_views, texture_bytes_queued, upload_bytes_released,
+                            "Metal idle cache cleanup"
+                        );
+                    }
                 }
-                if frame.is_multiple_of(4) && has_buried_pins() {
+                if work & reap_work::BURIED_PINS != 0 {
                     crate::list::metal::release_buried_segment_pins();
                 }
             }
@@ -1928,21 +1943,14 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         return;
     }
     start_reap_worker();
-    let need_bg = if frame > 0 {
-        let phase = frame % 30;
-        phase == 0
-            || phase == 10
-            || phase == 20
-            || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
-    } else {
-        false
-    };
+    let pressure = matches!(frame % 30, 15 | 25) && super::texture::under_memory_pressure();
+    let buried_pins = frame > 0 && frame.is_multiple_of(4) && has_buried_pins();
+    let work = reap_work::due(frame, pressure, buried_pins);
     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if frame > g.frame {
         g.frame = frame;
     }
-    g.need_bg |= need_bg;
+    g.work |= work;
     g.presents.push((frame, last_serial));
     REAP_WORKER_CV.notify_one();
 }

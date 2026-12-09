@@ -162,7 +162,7 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_METAL_TRIM_FILE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

@@ -642,6 +642,48 @@ pub(crate) fn evict_unused(frame: u64) {
     }
 }
 
+/// Drop cache-owned textures that can be rebuilt from title memory, and idle
+/// depth planes. Their handles still go through the normal deferred release.
+pub(crate) fn trim_idle_textures() -> (usize, usize, u64) {
+    let mut removed = Vec::new();
+    for shard in &TEXTURES {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { continue };
+        let mut index = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|key, texture| {
+            if !crate::reap_work::may_trim_texture(
+                texture.pinned(),
+                texture.live_slots.load(Ordering::Acquire),
+                Arc::strong_count(texture),
+            ) {
+                return true;
+            }
+            if let Some(by) = index.as_mut()
+                && let std::collections::hash_map::Entry::Occupied(mut entry) = by.entry(texture.memory)
+            {
+                entry.get_mut().retain(|other| other != key);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            texture.evicted.store(true, Ordering::Release);
+            removed.push(Arc::clone(texture));
+            false
+        });
+    }
+    let cached_bytes: u64 = removed.iter().map(|texture| texture.est_bytes).sum();
+    if !removed.is_empty() {
+        TOTAL_TEX_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| Some(bytes.saturating_sub(cached_bytes)))
+            .ok();
+        enqueue_pending_detach(removed.iter().filter_map(|texture| texture.take_tracked()));
+    }
+
+    let planes = std::mem::take(&mut *DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    let plane_bytes: u64 = planes.iter().map(|plane| plane.est_bytes).sum();
+    (removed.len(), planes.len(), cached_bytes.saturating_add(plane_bytes))
+}
+
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
@@ -1981,14 +2023,31 @@ impl Drop for StagingChunk {
                 return;
             }
         }
-        if let Some(m) = super::metal() {
-            m.release(raw.handle);
-        }
-        if raw.virtual_alloc {
-            // SAFETY: ours, no longer read by the GPU.
-            unsafe { VirtualFree(raw.at.cast(), 0, MEM_RELEASE) };
+        release_idle_chunk(raw);
+    }
+}
+
+fn release_idle_chunk(raw: RawChunk) {
+    if let Some(m) = super::metal() {
+        m.release(raw.handle);
+    }
+    if raw.virtual_alloc {
+        // SAFETY: ours, no longer read by the GPU.
+        unsafe { VirtualFree(raw.at.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Only chunks returned to the free pools after their last GPU use.
+pub(crate) fn trim_idle_uploads() -> usize {
+    let mut bytes = 0;
+    for pool in [&FREE_CHUNKS, &FREE_SMALL] {
+        let chunks = std::mem::take(&mut *pool.lock().unwrap_or_else(|e| e.into_inner()));
+        for raw in chunks {
+            bytes += raw.len;
+            release_idle_chunk(raw);
         }
     }
+    bytes
 }
 
 #[derive(Default)]

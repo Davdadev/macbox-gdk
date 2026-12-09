@@ -127,6 +127,8 @@ mod physical_runs;
 mod ranges;
 #[cfg(any(windows, test))]
 mod recent;
+#[cfg(any(windows, test))]
+mod reap_work;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod release_copies;
