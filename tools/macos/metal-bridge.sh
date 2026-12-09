@@ -1098,7 +1098,15 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 static void mfx_fg_init(void);
 static int mfx_temporal_allowed(void);
 static int mfx_temporal_supported;
-static int private_texture_heaps = 1;
+enum texture_heap_mode { TEXTURE_HEAPS_ALL, TEXTURE_HEAPS_NONE, TEXTURE_HEAPS_SMALL };
+static enum texture_heap_mode private_texture_heaps;
+
+static enum texture_heap_mode texture_heap_mode(const char *value)
+{
+    if (value && strcmp(value, "0") == 0) return TEXTURE_HEAPS_NONE;
+    if (value && strcmp(value, "small") == 0) return TEXTURE_HEAPS_SMALL;
+    return TEXTURE_HEAPS_ALL;
+}
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -1114,10 +1122,11 @@ static NTSTATUS init(void *p)
             return 0;
         }
         if (!device) {
-            const char *tex_heaps = getenv("MACBOX_METAL_TEX_HEAPS");
-            private_texture_heaps = !tex_heaps || strcmp(tex_heaps, "0") != 0;
-            if (!private_texture_heaps)
+            private_texture_heaps = texture_heap_mode(getenv("MACBOX_METAL_TEX_HEAPS"));
+            if (private_texture_heaps == TEXTURE_HEAPS_NONE)
                 fprintf(stderr, "macbox_metal: MACBOX_METAL_TEX_HEAPS=0: using standalone private textures\n");
+            else if (private_texture_heaps == TEXTURE_HEAPS_SMALL)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_TEX_HEAPS=small: using heaps for small private textures\n");
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
@@ -6735,6 +6744,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     int is_rt_small = is_rt && sa.size <= RT_SMALL_MAX_ALLOC;
     int is_small = !is_rt && sa.size <= TEX_SMALL_MAX_ALLOC;
+    // Pack small textures into the existing small heaps to limit the number
+    // of residency entries. Larger textures can retire individually.
+    if (private_texture_heaps == TEXTURE_HEAPS_SMALL && !is_small && !is_rt_small) return nil;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
@@ -6809,8 +6821,8 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        int standalone = a->storage == MTLStorageModePrivate && !private_texture_heaps;
-        if (a->storage == MTLStorageModePrivate && !standalone) {
+        int is_private = a->storage == MTLStorageModePrivate;
+        if (is_private && private_texture_heaps != TEXTURE_HEAPS_NONE) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
@@ -6819,7 +6831,7 @@ static NTSTATUS make_texture(void *p)
         if (!pooled) {
             // Use the existing recent set for standalone private textures.
             // An idle texture can leave residency without retaining its heap.
-            if (standalone) make_resident_recent(t);
+            if (is_private && private_texture_heaps != TEXTURE_HEAPS_ALL) make_resident_recent(t);
             else make_resident(t);
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);

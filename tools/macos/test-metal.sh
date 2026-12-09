@@ -44,6 +44,15 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
     exit 1
 fi
 cat "$log"
+case "${MACBOX_METAL_TEX_HEAPS:-}" in
+    small) texture_mode='MACBOX_METAL_TEX_HEAPS=small: using heaps for small private textures' ;;
+    0) texture_mode='MACBOX_METAL_TEX_HEAPS=0: using standalone private textures' ;;
+    *) texture_mode='' ;;
+esac
+if [ -n "$texture_mode" ] && ! grep -Fq "$texture_mode" "$log"; then
+    echo "The selected private texture allocation mode did not run." >&2
+    exit 1
+fi
 if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 94 passed; 0 failed; 0 ignored;' "$log"; then
     echo "The complete set of 94 Metal tests must run without skips." >&2
     exit 1
