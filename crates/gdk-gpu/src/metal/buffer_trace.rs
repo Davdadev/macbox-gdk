@@ -1,6 +1,7 @@
 //! Opt-in bookkeeping for Metal buffer lifetimes. This owns metadata only.
 
 use std::collections::{BTreeMap, HashMap};
+use std::panic::Location;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -37,9 +38,14 @@ enum Kind {
         pooled: bool,
         section: Option<Section>,
     },
-    Wrap {
-        sections: Vec<(u64, usize)>,
-    },
+    Wrap(WrapInfo),
+}
+
+#[derive(Clone)]
+struct WrapInfo {
+    start: usize,
+    source: &'static Location<'static>,
+    sections: Vec<(u64, usize)>,
 }
 
 #[derive(Default)]
@@ -125,7 +131,13 @@ pub(super) fn mapped(handle: Handle, at: usize, offset: usize, len: usize) {
     }
 }
 
-pub(super) fn wrapped(handle: Handle, at: usize, len: usize, allocated_bytes: u64) {
+pub(super) fn wrapped(
+    handle: Handle,
+    at: usize,
+    len: usize,
+    allocated_bytes: u64,
+    source: &'static Location<'static>,
+) {
     if !enabled() {
         return;
     }
@@ -156,7 +168,16 @@ pub(super) fn wrapped(handle: Handle, at: usize, len: usize, allocated_bytes: u6
         .into_iter()
         .map(|(id, ranges)| (id, ranges.total_len()))
         .collect();
-    state.insert(handle, len, allocated_bytes, Kind::Wrap { sections });
+    state.insert(
+        handle,
+        len,
+        allocated_bytes,
+        Kind::Wrap(WrapInfo {
+            start: at,
+            source,
+            sections,
+        }),
+    );
 }
 
 pub(super) fn unmapped(addresses: &[usize], token: u64) {
@@ -197,7 +218,7 @@ pub(super) fn submitted(handles: impl Iterator<Item = Handle>, serial: u64) {
     for handle in handles {
         if let Some(buffer) = state.buffers.get_mut(&handle) {
             buffer.last_pinned_serial = buffer.last_pinned_serial.max(serial);
-            if let Kind::Wrap { sections } = &buffer.kind {
+            if let Kind::Wrap(WrapInfo { sections, .. }) = &buffer.kind {
                 wrapped_sections.extend(sections.iter().map(|&(id, _)| id));
             }
         }
@@ -322,6 +343,26 @@ impl SectionSample {
     }
 }
 
+struct WrapSample {
+    id: u64,
+    backing_bytes: usize,
+    allocated_bytes: u64,
+    last_pinned_serial: u64,
+    info: WrapInfo,
+}
+
+impl WrapSample {
+    fn log(self) {
+        let named_bytes =
+            super::pages::named_bytes(self.info.start as u64, self.backing_bytes as u64);
+        tracing::info!(
+            buffer = self.id, allocated_bytes = self.allocated_bytes, backing_bytes = self.backing_bytes,
+            source = %self.info.source, named_bytes, last_pinned_serial = self.last_pinned_serial,
+            known_backings = ?self.info.sections, "Metal buffer trace wrapped"
+        );
+    }
+}
+
 fn sample(metal: &Metal, previous_ooms: u64, ooms: u64) {
     let (sections, mut shared, mut wraps, wrap_count, wrap_bytes) = {
         let state = state();
@@ -364,10 +405,16 @@ fn sample(metal: &Metal, previous_ooms: u64, ooms: u64) {
                         ));
                     }
                 }
-                Kind::Wrap { sections } => {
+                Kind::Wrap(info) => {
                     wrap_count += 1;
                     wrap_bytes += buffer.allocated_bytes;
-                    wraps.push((buffer.allocated_bytes, buffer.id, sections.clone()));
+                    wraps.push(WrapSample {
+                        id: buffer.id,
+                        backing_bytes: buffer.backing_bytes,
+                        allocated_bytes: buffer.allocated_bytes,
+                        last_pinned_serial: buffer.last_pinned_serial,
+                        info: info.clone(),
+                    });
                 }
             }
         }
@@ -375,7 +422,7 @@ fn sample(metal: &Metal, previous_ooms: u64, ooms: u64) {
     };
 
     shared.sort_unstable_by(|a, b| b.cmp(a));
-    wraps.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    wraps.sort_unstable_by_key(|wrap| std::cmp::Reverse((wrap.allocated_bytes, wrap.id)));
     let completed_serial = metal.completed();
     let allocated_bytes = super::allocated_bytes();
     let working_set_bytes = super::working_set();
@@ -415,8 +462,8 @@ fn sample(metal: &Metal, previous_ooms: u64, ooms: u64) {
             "Metal buffer trace standalone"
         );
     }
-    for (allocated_bytes, buffer, sections) in wraps.into_iter().take(8) {
-        tracing::info!(buffer, allocated_bytes, known_backings = ?sections, "Metal buffer trace wrapped");
+    for wrap in wraps.into_iter().take(8) {
+        wrap.log();
     }
 }
 

@@ -278,6 +278,7 @@ pub use physical_runs::{
 
 /// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`).
 #[cfg(windows)]
+#[track_caller]
 pub fn title_memory_committed(at: usize, len: usize) {
     title_memory_committed_with(at, len, true);
 }
@@ -286,6 +287,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// residency wiring for CPU-only allocations (`gpu_accessible == false`) until
 /// GPU work actually references them.
 #[cfg(windows)]
+#[track_caller]
 pub fn title_memory_committed_with(at: usize, len: usize, gpu_accessible: bool) {
     if metal::on() && at != 0 {
         if gpu_accessible {

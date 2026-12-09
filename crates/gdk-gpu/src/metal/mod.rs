@@ -293,6 +293,7 @@ pub(crate) struct Object {
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
+    #[track_caller]
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
         let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
@@ -300,7 +301,13 @@ impl Metal {
         if a.ok == 0 {
             return None;
         }
-        buffer_trace::wrapped(a.handle, va as usize, len, a.allocated_bytes);
+        buffer_trace::wrapped(
+            a.handle,
+            va as usize,
+            len,
+            a.allocated_bytes,
+            std::panic::Location::caller(),
+        );
         Some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 

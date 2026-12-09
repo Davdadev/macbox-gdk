@@ -130,6 +130,7 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
 /// `MACBOX_MLOCK_XMEM=1`, pins the range in wired physical RAM via `mlock`
 /// (subject to the bridge's host headroom cap) so macOS cannot compress or
 /// swap it.
+#[track_caller]
 pub(crate) fn defer_wrap(at: usize, len: usize) {
     let Some(m) = super::metal() else {
         return;
@@ -1373,6 +1374,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
+#[track_caller]
 pub(crate) fn wrap(at: usize, len: usize) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
@@ -1494,6 +1496,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
 /// Wraps `[at, at + len)` of title memory for the GPU with every page
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
+#[track_caller]
 fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,

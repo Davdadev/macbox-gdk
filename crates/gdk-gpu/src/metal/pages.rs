@@ -261,6 +261,19 @@ fn pages(va: u64, len: u64) -> impl Iterator<Item = (u64, u32)> {
     })
 }
 
+/// Sample bytes within a wrap whose virtual pages have been named. This is
+/// page-table coverage, independent of explicit Metal buffer bindings.
+pub(super) fn named_bytes(va: u64, len: u64) -> u64 {
+    count_named_bytes(va, len, is_page_covered)
+}
+
+fn count_named_bytes(va: u64, len: u64, covered: impl Fn(u64) -> bool) -> u64 {
+    pages(va, len)
+        .filter(|&(page, _)| covered(page << PAGE_SHIFT))
+        .map(|(_, bytes)| u64::from(bytes))
+        .sum()
+}
+
 impl Owners {
     fn live(&self) -> impl Iterator<Item = Arc<Table>> + '_ {
         self.tables.iter().filter_map(Weak::upgrade)
@@ -675,6 +688,17 @@ pub(crate) fn shared_unmarked(slots: usize) -> Option<Arc<Ours>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_bytes_counts_only_the_part_of_each_covered_page_in_the_wrap() {
+        let page = 1 << PAGE_SHIFT;
+        let start = page - 16;
+        let len = page + 48;
+        let covered = |at| at == 0 || at == 2 * page;
+        assert_eq!(count_named_bytes(start, len, covered), 48);
+        assert_eq!(count_named_bytes(start, 0, covered), 0);
+        assert_eq!(count_named_bytes(TOP - 16, 48, |_| true), 16);
+    }
 
     #[test]
     fn a_range_touches_its_pages_with_the_bytes_it_holds() {
