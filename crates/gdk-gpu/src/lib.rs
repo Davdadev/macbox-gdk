@@ -298,6 +298,13 @@ pub fn title_memory_committed_with(at: usize, len: usize, gpu_accessible: bool) 
     }
 }
 
+/// Try to leave a new graphics reservation unwired until the native Metal
+/// backend needs it. The caller keeps the host virtual allocation committed.
+#[cfg(windows)]
+pub fn defer_large_graphics_commit(at: usize, len: usize) -> bool {
+    metal::on() && at != 0 && metal::memory::defer_large_graphics(at, len)
+}
+
 /// Unwraps title memory `[at, at + len)` before it is freed or unmapped under Metal.
 #[cfg(windows)]
 pub fn metal_memory_unmapping(at: usize, len: usize) {

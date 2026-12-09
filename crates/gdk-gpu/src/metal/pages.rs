@@ -378,10 +378,14 @@ impl Owners {
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
+    super::memory::ensure_graphics_wrapped(start, len);
     let mut o = owners();
     if o.named.insert((start, len)) {
         o.cover(start, len, 1);
     }
+    drop(o);
+    // A commit can register between the first check and the cover update.
+    super::memory::ensure_graphics_wrapped(start, len);
 }
 
 /// A title buffer was released (`crate::shadow::unregister`): its pages,
@@ -401,17 +405,21 @@ pub(crate) fn name_holding(address: u64, len: u64) {
         return;
     }
     if is_page_covered(address) {
+        super::memory::ensure_graphics_wrapped(address, len.max(1));
         return;
     }
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
         name_buffer(start, len);
         return;
     }
-    let mut o = owners();
     let start = address & !(WINDOW - 1);
+    super::memory::ensure_graphics_wrapped(start, WINDOW);
+    let mut o = owners();
     if o.windows.insert(start) {
         o.cover(start, WINDOW, 1);
     }
+    drop(o);
+    super::memory::ensure_graphics_wrapped(start, WINDOW);
 }
 
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
