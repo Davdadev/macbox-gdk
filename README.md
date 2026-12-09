@@ -143,7 +143,7 @@ See [docs/macos.md](docs/macos.md) for keyboard/controller mappings and deeper b
 ```bash
 cargo test --workspace        # host unit tests
 cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh     # 91 synthetic Metal GPU tests under Wine
+tools/macos/test-metal.sh     # 94 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog
